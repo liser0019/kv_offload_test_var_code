@@ -1,0 +1,214 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Host adapter regression and an optional smoke test against the installed A5 ops."""
+
+import importlib.util
+import os
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import torch
+
+ROOT = Path(__file__).resolve().parents[3]
+SPEC = importlib.util.spec_from_file_location(
+    "joint_lru", ROOT / "vllm_ascend/distributed/kv_transfer/sparse_kv_offload/sparse_kv_joint_lru.py"
+)
+joint = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(joint)
+
+
+class JointPlanTest(unittest.TestCase):
+    def test_route(self):
+        for width, cap in [(1, 4096), (2, 4096), (4, 8192)]:
+            self.assertTrue(joint.supports_joint_plan(width, 2048, cap, 1048576))
+        for width, cap in [(4, 4096), (8, 8192)]:
+            self.assertFalse(joint.supports_joint_plan(width, 2048, cap, 1048576))
+
+    def test_ragged_rows_and_padding(self):
+        indices = torch.tensor([[5, 1, 1, -1], [4, 3, 8, -1], [4, 1, 2, 0], [7, 7, 7, 7]], dtype=torch.int32)
+        ordered, stable, visible, perm, rank, packed, valid = joint.prepare_joint_rows(
+            indices,
+            torch.tensor([11, 12]),
+            torch.tensor([0, 0, 1, 0]),
+            torch.tensor([2, 3]),
+            torch.tensor([5, 5, 4, 8]),
+            torch.tensor([6, 5, 4, 8]),
+            torch.tensor([[0, 1], [-1, 0]]),
+            4,
+            2,
+            32,
+            2,
+        )
+        self.assertEqual(
+            ordered.tolist(), [[1, -1, -1, -1], [3, -1, -1, -1]] + [[-1] * 4] * 2 + [[2, -1, -1, -1]] + [[-1] * 4] * 3
+        )
+        self.assertEqual(stable.tolist(), [5, 5, 32, 32, 4, 32, 32, 32])
+        self.assertEqual(visible.tolist(), [6, 5, 0, 0, 4, 0, 0, 0])
+        restored = torch.empty_like(indices).scatter_(
+            1, perm, torch.where(valid[:, None], ordered[packed].gather(1, rank), -1)
+        )
+        self.assertEqual(restored.tolist(), [[-1, 1, 1, -1], [-1, 3, -1, -1], [-1, -1, 2, -1], [-1] * 4])
+
+    def test_rejects_oversize_group(self):
+        with self.assertRaisesRegex(RuntimeError, "group width"):
+            joint.prepare_joint_rows(
+                torch.zeros((3, 4), dtype=torch.int32),
+                torch.tensor([11]),
+                torch.zeros(3),
+                torch.tensor([3]),
+                torch.ones(3),
+                torch.ones(3),
+                torch.ones((1, 2)),
+                2,
+                2,
+                32,
+                2,
+            )
+
+    def test_adapter_with_reference_ops(self):
+        # Model the fixed-width descriptor ABI and row-addressed Transfer on CPU.
+        # The references cover cold fill and complete reuse for this fixture only.
+        def plan(
+            ids,
+            ordered,
+            stable,
+            visible,
+            mapping,
+            active,
+            last,
+            cache,
+            lru,
+            slots,
+            counts,
+            tokens,
+            destinations,
+            workspace,
+            modes,
+            owners,
+            pages,
+            capacity,
+            limit,
+            block,
+        ):
+            width = ordered.size(0) // len(ids)
+            for request, identity in enumerate(ids):
+                start = request * width
+                group = slice(start, start + width)
+                rows = ordered[group]
+                unique = rows[rows >= 0].unique(sorted=True)
+                slots[group] = torch.where(rows >= 0, torch.searchsorted(unique, rows), -1).int()
+                remaining = 0
+                if last[start] != identity:
+                    last[start] = identity
+                    remaining = len(unique)
+                    tokens[group].view(-1)[:remaining] = unique
+                    destinations[group].view(-1)[:remaining] = torch.arange(remaining)
+                for lane in range(width):
+                    counts[start + lane] = min(remaining, rows.shape[1])
+                    remaining -= counts[start + lane].item()
+
+        def transfer(
+            counts,
+            tokens,
+            slots,
+            mapping,
+            pages,
+            bases,
+            active,
+            k_buf,
+            v_buf,
+            topk,
+            capacity,
+            block,
+            host_blocks,
+            k_bytes,
+            v_bytes,
+        ):
+            for row, count in enumerate(counts.tolist()):
+                logical = tokens[row, :count].long()
+                source = pages[mapping[row], logical // block] * block + logical % block
+                for base, target in zip(bases.tolist(), (k_buf, v_buf)):
+                    target[row, slots[row, :count].long(), 0] = self.host_sources[base][source]
+
+        with (
+            patch.object(torch.ops._C_ascend, "npu_sparse_kv_joint_plan", plan, create=True),
+            patch.object(torch.ops._C_ascend, "npu_sparse_kv_transfer", transfer, create=True),
+        ):
+            self.exercise("cpu")
+
+    def exercise(self, device):
+        # First request produces 3000 cold misses, crossing a descriptor row boundary.
+        k = 2048
+        c = 8192
+        block = 128
+        context = 4096
+        rows = torch.tensor([0, 0, 0, 0, 1], dtype=torch.int32, device=device)
+        index = torch.arange(k, dtype=torch.int32, device=device).flip([0])
+        top = torch.stack([index, index + 952, index, index, index])
+        pages = torch.arange(64, dtype=torch.int32, device=device).reshape(2, 32)
+        # Integer payload is reinterpreted as BF16 to keep each source token bit-exact.
+        host = (
+            torch.arange(8192, dtype=torch.int32, device=device)
+            .short()
+            .view(torch.bfloat16)
+            .reshape(-1, 1)
+            .repeat(1, 32)
+            .contiguous()
+        )
+        layer2 = (host.view(torch.int16) + 9).view(torch.bfloat16)
+        self.host_sources = {tensor.data_ptr(): tensor for tensor in (host, layer2)}
+        slots = torch.empty_like(top)
+        planner = joint.SparseKVJointLru(
+            width=4,
+            max_requests=2,
+            topk=k,
+            capacity=c,
+            max_token=context,
+            block_size=block,
+            host_num_blocks=64,
+            token_size_bytes_k=64,
+            token_size_bytes_v=64,
+            host_k_bases=[host.data_ptr(), layer2.data_ptr()],
+            host_v_bases=[host.data_ptr(), layer2.data_ptr()],
+            current_slots=slots,
+            device=device,
+        )
+        kw = dict(
+            layer_id=0,
+            req_ids=torch.tensor([21, 22], device=device),
+            topk_indices=top,
+            stable_prefix_lens=torch.full_like(rows, context),
+            visible_seq_lens=torch.full_like(rows, context),
+            token_to_req=rows,
+            query_ends=torch.tensor([4, 5], device=device),
+            block_table=pages,
+        )
+        buffers = [torch.zeros((2, c, 1, 32), dtype=torch.bfloat16, device=device) for _ in range(4)]
+
+        def verify(buf, delta):
+            observed = buf.view(torch.int16)[rows.long()[:, None], slots.long(), 0, 0].cpu().int()
+            torch.testing.assert_close(observed, (top + rows[:, None] * 4096 + delta).cpu())
+
+        planner.plan_and_transfer(**kw, resident_k=buffers[0], resident_v=buffers[1])
+        self.assertEqual(planner.descriptors[0].tolist(), [3000, 2048])
+        verify(buffers[0], 0)
+        verify(buffers[1], 0)
+        planner.transfer_reused_plan(
+            layer_id=1, block_table=pages, resident_k=buffers[2], resident_v=buffers[3], token_to_req=rows
+        )
+        verify(buffers[2], 9)
+        verify(buffers[3], 9)
+        planner.plan_and_transfer(**kw, resident_k=buffers[0], resident_v=buffers[1])
+        self.assertEqual(planner.descriptors[0].tolist(), [0, 0])
+        verify(buffers[0], 0)
+
+    @unittest.skipUnless(os.getenv("JOINT_PLAN_NPU_TEST") == "1", "requires built vLLM Ascend extension on A5")
+    def test_device_chain(self):
+        import torch_npu  # noqa: F401
+        import vllm_ascend.vllm_ascend_C  # noqa: F401
+
+        self.exercise("npu")
+
+
+if __name__ == "__main__":
+    unittest.main()

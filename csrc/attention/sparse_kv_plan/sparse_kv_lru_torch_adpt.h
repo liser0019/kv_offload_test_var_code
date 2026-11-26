@@ -23,6 +23,18 @@ inline void RunSparseKvTransfer(const at::Tensor& missCount, const at::Tensor& m
 }
 }  // namespace
 
+inline void npu_sparse_kv_joint_plan(const at::Tensor& reqIds, const at::Tensor& indices,
+                                     const at::Tensor& stable, const at::Tensor& visible,
+                                     const at::Tensor& requests, const at::Tensor& activeRows,
+                                     at::Tensor lastIds, at::Tensor cache, at::Tensor lru, at::Tensor slots,
+                                     at::Tensor counts, at::Tensor tokens, at::Tensor destinations,
+                                     at::Tensor workspace, at::Tensor modes, at::Tensor owners, at::Tensor pages,
+                                     int64_t capacity, int64_t maxToken, int64_t blockSize) {
+  EXEC_NPU_CMD(aclnnSparseKvJointPlan, reqIds, indices, stable, visible, requests, activeRows,
+               capacity, maxToken, blockSize, lastIds, cache, lru, slots, counts, tokens,
+               destinations, workspace, modes, owners, pages);
+}
+
 inline void npu_sparse_kv_plan_transfer(const at::Tensor& reqIds, const at::Tensor& topkIndices,
                                         const at::Tensor& stablePrefixLens, const at::Tensor& visibleSeqLens,
                                         const at::Tensor& tokenToReq, const at::Tensor& blockTable,

@@ -1166,7 +1166,10 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             token_to_req,
             capturing=self._in_graph_runtime(),
             skip_topk=self.skip_topk,
+            query_ends=decode_cum_query_lens,
         )
+        if manager.uses_joint_plan:
+            resident_block_table = manager.resident_block_table_npu.index_select(0, row_to_req)
         decode_attn_output = DeviceOperator.execute_sparse_flash_attention_process(
             self,
             ql_nope[:num_decode_tokens],

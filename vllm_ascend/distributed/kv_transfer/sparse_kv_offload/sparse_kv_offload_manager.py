@@ -31,6 +31,10 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.utils import CpuGpuBuffer
 
 from vllm_ascend.ascend_config import SparseKVOffloadConfig, get_ascend_config
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_joint_lru import (
+    SparseKVJointLru,
+    supports_joint_plan,
+)
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_simt_lru import SparseKVSimtLru
 from vllm_ascend.utils import AscendDeviceType, bootstrap_custom_op_env, enable_custom_op, get_ascend_device_type
 
@@ -582,6 +586,10 @@ class SparseKVOffloadManager:
         decode_width = 1
         if vllm_config.speculative_config is not None:
             decode_width += vllm_config.speculative_config.num_speculative_tokens
+        self.decode_width = decode_width
+        self.uses_joint_plan = self.uses_simt_lru and not self.use_fused_overlap and supports_joint_plan(
+            decode_width, self.topk, self.topk_buffer_size, self.max_model_len
+        )
         self.max_num_topk_rows = min(
             self.max_num_tokens,
             self.max_num_reqs * decode_width,
@@ -867,8 +875,16 @@ class SparseKVOffloadManager:
                     f"layer={layer_id}, expected={host_num_blocks}, "
                     f"k_blocks={k_cache.shape[0]}, v_blocks={v_cache.shape[0]}"
                 )
-        self.simt_lru = SparseKVSimtLru(
-            max_rows=self.max_num_topk_rows,
+        if self.uses_joint_plan and not hasattr(_sparse_kv_ops(), "npu_sparse_kv_joint_plan"):
+            raise RuntimeError("Rebuild the A5 custom operators and vLLM Ascend extension for SparseKvJointPlan")
+        backend = SparseKVJointLru if self.uses_joint_plan else SparseKVSimtLru
+        geometry = (
+            {"width": self.decode_width, "max_requests": min(self.max_num_reqs, self.max_num_topk_rows)}
+            if self.uses_joint_plan
+            else {"max_rows": self.max_num_topk_rows}
+        )
+        self.simt_lru = backend(
+            **geometry,
             topk=self.topk,
             capacity=self.topk_buffer_size,
             max_token=self.max_model_len,
@@ -882,7 +898,7 @@ class SparseKVOffloadManager:
             device=device,
         )
         self._onload_topk_kv_impl = self._onload_topk_kv_simt
-        logger.info_once("Sparse KV offload uses the Atlas A5 NPU SIMT LRU planner with persistent device state.")
+        logger.info_once("Sparse KV offload uses %s on Atlas A5.", backend.__name__)
 
     def register_kv_caches(
         self,
@@ -1348,6 +1364,7 @@ class SparseKVOffloadManager:
         token_to_req_npu: torch.Tensor | None = None,
         capturing: bool = False,
         skip_topk: bool = False,
+        query_ends: torch.Tensor | None = None,
     ):
         return self._onload_topk_kv_impl(
             layer_name,
@@ -1362,6 +1379,7 @@ class SparseKVOffloadManager:
             token_to_req_npu,
             capturing,
             skip_topk,
+            **({"query_ends": query_ends} if self.uses_joint_plan else {}),
         )
 
     def _onload_topk_kv_simt(
@@ -1378,10 +1396,11 @@ class SparseKVOffloadManager:
         token_to_req_npu: torch.Tensor | None = None,
         capturing: bool = False,
         skip_topk: bool = False,
+        query_ends: torch.Tensor | None = None,
     ) -> None:
         del num_reqs, current_slots_npu, capturing
         layer_id = self._get_offload_layer_id(layer_name)
-        if layer_id in (0, self.mtp_layer_id):
+        if not self.uses_joint_plan and layer_id in (0, self.mtp_layer_id):
             self.simt_lru.set_active_rows(num_tokens)
         # Backbone skip layers keep the same row mapping and mirror the Plan
         # owner's resident slots, so only their layer-specific payload needs
@@ -1401,6 +1420,7 @@ class SparseKVOffloadManager:
             layer_id=layer_id,
             req_ids=req_ids_npu,
             topk_indices=topk_indices_npu,
+            **({"query_ends": query_ends} if self.uses_joint_plan else {}),
             stable_prefix_lens=stable_prefix_lens_npu,
             visible_seq_lens=visible_seq_lens_npu,
             token_to_req=token_to_req_npu,
