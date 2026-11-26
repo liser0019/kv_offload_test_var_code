@@ -1389,6 +1389,8 @@ class SparseKVOffloadConfig:
     enabled: bool = False
     topk_buffer_size: int = 4096
     dram_size_per_dp_GB: int = 128
+    # Page allocation for the A5 rank-local MemFabric pool.
+    a5_host_pool_pages: Literal["giant", "ordinary"] = "giant"
     keep_device_kv_cache: bool = False
     topk: int = dataclasses.field(default=0, init=False)
     use_fused_overlap: bool = False

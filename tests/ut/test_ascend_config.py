@@ -714,6 +714,12 @@ class TestShortRequestFirstConfig(TestBase):
 
 
 class TestSparseKVOffloadConfig(TestBase):
+    def test_a5_host_pool_pages(self):
+        self.assertEqual(SparseKVOffloadConfig().a5_host_pool_pages, "giant")
+        self.assertEqual(SparseKVOffloadConfig(a5_host_pool_pages="ordinary").a5_host_pool_pages, "ordinary")
+        with self.assertRaises(ValueError):
+            SparseKVOffloadConfig(a5_host_pool_pages="invalid")
+
     def test_disabled_string_false_does_not_enter_enabled_path(self):
         config = SparseKVOffloadConfig.from_additional_config(SimpleNamespace(), {"enabled": "false"})
 

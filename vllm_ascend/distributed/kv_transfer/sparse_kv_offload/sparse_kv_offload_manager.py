@@ -523,7 +523,9 @@ class SparseKVOffloadManager:
             config.world_size = 1
             config.rank_id = 0
             config.scene = offload.Scene.LOCAL
-            config.flags = offload.OFFLOAD_FLAG_GIANT_PAGE
+            config.flags = (
+                offload.OFFLOAD_FLAG_GIANT_PAGE if self.sparse_kv_offload_config.a5_host_pool_pages == "giant" else 0
+            )
         else:
             config.alloc_size = pool_size_bytes if self.tp_rank == 0 else 0
             config.world_size = self.tp_size
