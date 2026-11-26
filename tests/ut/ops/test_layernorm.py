@@ -74,6 +74,11 @@ def test_RMSNorm_supports_quant_config_without_quant_description(default_vllm_co
     assert layer.bias is None
 
 
+def test_RMSNorm_ignores_sparse_indexer_layernorm_bias(default_vllm_config):
+    default_vllm_config.quant_config.quant_description = {"model.layers.5.self_attn.indexer.k_norm.bias": "FLOAT"}
+    assert RMSNorm(hidden_size=8, eps=1e-05).bias is None
+
+
 def test_RMSNorm_creates_bias_from_quant_description(default_vllm_config):
     quant_config = MagicMock()
     quant_config.quant_description = {"model.layers.0.input_layernorm.bias": "W8A8"}
