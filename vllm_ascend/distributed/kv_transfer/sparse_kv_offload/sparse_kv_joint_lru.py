@@ -5,7 +5,11 @@ import torch
 
 
 def supports_joint_plan(width, topk, capacity, max_token):
-    return topk == 2048 and 0 < max_token <= (1 << 20) and (width, capacity) in {(1, 4096), (2, 4096), (4, 8192)}
+    if topk != 2048 or not 0 < max_token <= (1 << 20) or not 1 <= width <= 8:
+        return False
+    # Match the capacity contract in sparse_kv_joint_plan_config::MakeJointTiling.
+    required_capacity = 4096 if width <= 2 else (8192 if width <= 4 else 16384)
+    return capacity == required_capacity
 
 
 def prepare_joint_rows(

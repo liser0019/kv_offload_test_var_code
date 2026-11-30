@@ -19,9 +19,12 @@ SPEC.loader.exec_module(joint)
 
 class JointPlanTest(unittest.TestCase):
     def test_route(self):
-        for width, cap in [(1, 4096), (2, 4096), (4, 8192)]:
+        geometry = [(1, 4096), (2, 4096), (3, 8192), (4, 8192)] + [(width, 16384) for width in range(5, 9)]
+        for width, cap in geometry:
             self.assertTrue(joint.supports_joint_plan(width, 2048, cap, 1048576))
-        for width, cap in [(4, 4096), (8, 8192)]:
+            self.assertFalse(joint.supports_joint_plan(width, 2048, cap, 1048577))
+            self.assertFalse(joint.supports_joint_plan(width, 1024, cap, 1048576))
+        for width, cap in [(0, 4096), (3, 4096), (4, 16384), (8, 8192), (9, 16384)]:
             self.assertFalse(joint.supports_joint_plan(width, 2048, cap, 1048576))
 
     def test_ragged_rows_and_padding(self):
@@ -134,21 +137,28 @@ class JointPlanTest(unittest.TestCase):
             patch.object(torch.ops._C_ascend, "npu_sparse_kv_joint_plan", plan, create=True),
             patch.object(torch.ops._C_ascend, "npu_sparse_kv_transfer", transfer, create=True),
         ):
-            self.exercise("cpu")
+            for width in (4, 8):
+                with self.subTest(width=width):
+                    self.exercise("cpu", width)
 
-    def exercise(self, device):
-        # First request produces 3000 cold misses, crossing a descriptor row boundary.
+    def exercise(self, device, width):
         k = 2048
-        c = 8192
         block = 128
-        context = 4096
-        rows = torch.tensor([0, 0, 0, 0, 1], dtype=torch.int32, device=device)
         index = torch.arange(k, dtype=torch.int32, device=device).flip([0])
-        top = torch.stack([index, index + 952, index, index, index])
-        pages = torch.arange(64, dtype=torch.int32, device=device).reshape(2, 32)
+        if width == 4:
+            c, context, cold_misses = 8192, 4096, 3000
+            top = torch.stack([index, index + 952, index, index, index])
+        else:
+            # Disjoint rows fill the entire 16K cache, so the descriptor list
+            # spans all eight rows. The second request still has ragged input.
+            c = context = cold_misses = 16384
+            top = torch.stack([index + row * k for row in range(width)] + [index])
+        rows = torch.tensor([0] * width + [1], dtype=torch.int32, device=device)
+        host_blocks = 2 * context // block
+        pages = torch.arange(host_blocks, dtype=torch.int32, device=device).reshape(2, -1)
         # Integer payload is reinterpreted as BF16 to keep each source token bit-exact.
         host = (
-            torch.arange(8192, dtype=torch.int32, device=device)
+            torch.arange(2 * context, dtype=torch.int32, device=device)
             .short()
             .view(torch.bfloat16)
             .reshape(-1, 1)
@@ -159,13 +169,13 @@ class JointPlanTest(unittest.TestCase):
         self.host_sources = {tensor.data_ptr(): tensor for tensor in (host, layer2)}
         slots = torch.empty_like(top)
         planner = joint.SparseKVJointLru(
-            width=4,
+            width=width,
             max_requests=2,
             topk=k,
             capacity=c,
             max_token=context,
             block_size=block,
-            host_num_blocks=64,
+            host_num_blocks=host_blocks,
             token_size_bytes_k=64,
             token_size_bytes_v=64,
             host_k_bases=[host.data_ptr(), layer2.data_ptr()],
@@ -180,17 +190,17 @@ class JointPlanTest(unittest.TestCase):
             stable_prefix_lens=torch.full_like(rows, context),
             visible_seq_lens=torch.full_like(rows, context),
             token_to_req=rows,
-            query_ends=torch.tensor([4, 5], device=device),
+            query_ends=torch.tensor([width, width + 1], device=device),
             block_table=pages,
         )
         buffers = [torch.zeros((2, c, 1, 32), dtype=torch.bfloat16, device=device) for _ in range(4)]
 
         def verify(buf, delta):
             observed = buf.view(torch.int16)[rows.long()[:, None], slots.long(), 0, 0].cpu().int()
-            torch.testing.assert_close(observed, (top + rows[:, None] * 4096 + delta).cpu())
+            torch.testing.assert_close(observed, (top + rows[:, None] * context + delta).cpu())
 
         planner.plan_and_transfer(**kw, resident_k=buffers[0], resident_v=buffers[1])
-        self.assertEqual(planner.descriptors[0].tolist(), [3000, 2048])
+        self.assertEqual(planner.descriptors[0].tolist(), [cold_misses, 2048])
         verify(buffers[0], 0)
         verify(buffers[1], 0)
         planner.transfer_reused_plan(
@@ -205,9 +215,15 @@ class JointPlanTest(unittest.TestCase):
     @unittest.skipUnless(os.getenv("JOINT_PLAN_NPU_TEST") == "1", "requires built vLLM Ascend extension on A5")
     def test_device_chain(self):
         import torch_npu  # noqa: F401
+
+        from vllm_ascend.utils import bootstrap_custom_op_env
+
+        bootstrap_custom_op_env()
         import vllm_ascend.vllm_ascend_C  # noqa: F401
 
-        self.exercise("npu")
+        for width in (4, 8):
+            with self.subTest(width=width):
+                self.exercise("npu", width)
 
 
 if __name__ == "__main__":
