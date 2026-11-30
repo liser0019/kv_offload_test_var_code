@@ -714,6 +714,26 @@ class TestShortRequestFirstConfig(TestBase):
 
 
 class TestSparseKVOffloadConfig(TestBase):
+    def test_a5_tp_shared_pool_preconditions(self):
+        self.assertEqual(SparseKVOffloadConfig().a5_host_pool_scope, "rank_local")
+        vllm_config = SimpleNamespace(
+            kv_transfer_config=SimpleNamespace(
+                is_kv_consumer=True, kv_connector="SfaRemoteD2HConnector", kv_port=18300
+            ),
+            model_config=SimpleNamespace(enforce_eager=True),
+            parallel_config=SimpleNamespace(data_parallel_size=1, tensor_parallel_size=2),
+        )
+        config = SparseKVOffloadConfig(a5_host_pool_scope="tp_shared")
+        config._validate_a5_shared_pool(vllm_config)
+
+        vllm_config.model_config.enforce_eager = False
+        with self.assertRaisesRegex(ValueError, "--enforce-eager"):
+            config._validate_a5_shared_pool(vllm_config)
+        vllm_config.model_config.enforce_eager = True
+        vllm_config.kv_transfer_config.kv_port = 18499
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            config._validate_a5_shared_pool(vllm_config)
+
     def test_a5_host_pool_pages(self):
         self.assertEqual(SparseKVOffloadConfig().a5_host_pool_pages, "giant")
         self.assertEqual(SparseKVOffloadConfig(a5_host_pool_pages="ordinary").a5_host_pool_pages, "ordinary")

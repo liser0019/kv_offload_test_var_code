@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
 
@@ -56,12 +56,109 @@ def _make_memory_plan_inputs(max_num_seqs=2):
     return specs, vllm_config, alignment_reserve
 
 
+class TestA5SharedHostPool(unittest.TestCase):
+    def make_manager(self, rank):
+        manager = SparseKVOffloadManager.__new__(SparseKVOffloadManager)
+        manager.tp_rank = rank
+        manager.tp_size = 2
+        manager.tp_group = MagicMock()
+        manager.vllm_config = SimpleNamespace(
+            parallel_config=SimpleNamespace(data_parallel_rank=3),
+            kv_transfer_config=SimpleNamespace(
+                kv_connector_extra_config={"memfabric_transfer_protocol": "device_urma"}
+            ),
+        )
+        manager.sparse_kv_offload_config = SimpleNamespace(
+            a5_host_pool_scope="tp_shared",
+            a5_shared_pool_port_base=18500,
+        )
+        manager.use_fused_overlap = False
+        manager.uses_simt_lru = True
+        manager.rank_local_host_pool = False
+        manager.a5_tp_shared_host_pool = True
+        return manager
+
+    def test_only_owner_allocates_backing(self):
+        fabric = MagicMock()
+        fabric.OffloadConfig.side_effect = SimpleNamespace
+        fabric.initialize.return_value = 0
+        with patch.object(manager_module, "offload", fabric):
+            for rank, expected_size in enumerate((4096, 0)):
+                self.make_manager(rank)._initialize_offload_pool(4096)
+                config = fabric.initialize.call_args.args[0]
+                self.assertEqual((config.rank_id, config.world_size), (rank, 2))
+                self.assertEqual((config.reserve_size, config.alloc_size), (4096, expected_size))
+                self.assertEqual(config.flags, fabric.OFFLOAD_FLAG_ACL_SHARED_HOST)
+                self.assertEqual(config.scene, fabric.Scene.SHARED)
+                self.assertEqual(config.store_url, "tcp://127.0.0.1:18503")
+
+    def test_peer_translates_shared_host_addresses_on_its_own_device(self):
+        manager = self.make_manager(1)
+        manager._broadcast_shared_pool_metadata = MagicMock()
+        manager.hvas_k_bases = [1000, 2000]
+        manager.hvas_v_bases = [3000, 4000]
+        fabric = SimpleNamespace(get_dva=MagicMock(side_effect=lambda addr: addr + 5000))
+        with patch.object(manager_module, "offload", fabric):
+            manager._initialize_pool_address_tables()
+        manager._broadcast_shared_pool_metadata.assert_called_once()
+        self.assertEqual(manager.dvas_k_bases, [6000, 7000])
+        self.assertEqual(manager.dvas_v_bases, [8000, 9000])
+
+    def test_shared_decode_orders_old_reads_write_and_new_reads(self):
+        for rank in (0, 1):
+            with self.subTest(rank=rank):
+                manager = self.make_manager(rank)
+                trace = MagicMock()
+                manager._shared_pool_read_events = {"layer": trace.read_event}
+                manager.tp_group = trace.tp
+                manager._offload_new_kv_on_current_stream = trace.write
+                manager._npu_runtime = trace.npu
+                args = ("layer", None, None, None, None, None, None, None)
+                manager.offload_new_kv(*args)
+                expected = [call.read_event.synchronize(), call.tp.barrier()]
+                if rank == 0:
+                    expected += [
+                        call.write(*args, False),
+                        call.npu.current_stream(),
+                        call.npu.current_stream().synchronize(),
+                    ]
+                self.assertEqual(trace.mock_calls, expected + [call.tp.barrier()])
+
+    def test_shared_pool_requires_matching_memfabric(self):
+        fabric = SimpleNamespace(get_dva=lambda addr: addr)
+        with (
+            patch.object(manager_module, "offload", fabric),
+            self.assertRaisesRegex(RuntimeError, "OFFLOAD_FLAG_ACL_SHARED_HOST"),
+        ):
+            self.make_manager(0)._initialize_offload_pool(4096)
+
+    def test_shared_refill_records_the_last_host_read(self):
+        manager = self.make_manager(1)
+        manager.uses_joint_plan = False
+        manager._shared_pool_read_events = {}
+        trace = MagicMock()
+        manager._npu_runtime = trace.npu
+        manager._onload_topk_kv_impl = trace.refill
+        args = ("layer", 1, 1, None, None, None, None, None, None)
+        manager.onload_topk_kv(*args)
+        self.assertEqual(
+            trace.mock_calls,
+            [
+                call.refill(*args, None, False, False),
+                call.npu.Event(),
+                call.npu.current_stream(),
+                call.npu.Event().record(trace.npu.current_stream.return_value),
+            ],
+        )
+        self.assertIs(manager._shared_pool_read_events["layer"], trace.npu.Event.return_value)
+
+
 class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
     def test_non_a3_is_rejected(self):
         with (
             patch.object(manager_module, "_SPARSE_KV_OFFLOAD_MANAGER", None),
             patch.object(manager_module, "get_ascend_device_type", return_value=AscendDeviceType.A2),
-            self.assertRaisesRegex(RuntimeError, "Sparse KV offload is only support on A3"),
+            self.assertRaisesRegex(RuntimeError, "Sparse KV offload supports Atlas A3 and A5"),
         ):
             manager_module.init_sparse_kv_offload_manager(None, None, None)
 
@@ -271,6 +368,7 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
             topk_buffer_size=1,
             topk=1,
             use_fused_overlap=False,
+            a5_host_pool_scope="rank_local",
             dram_size_per_dp_GB=dram_size_per_dp_gb,
         )
         return vllm_config, kv_cache_config, offload_config

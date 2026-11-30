@@ -558,8 +558,8 @@ class MembPullReadThread(threading.Thread):
         n_indexer = 0
 
         # Main MLA is replicated across P ranks, so only the group's first P
-        # contributor supplies it. A3 splits the write across one TP-shared
-        # Host pool; A5 fills every rank-local Host pool completely.
+        # contributor supplies it. A TP-shared Host pool is filled in disjoint
+        # ranges; each private Host pool gets a complete copy instead.
         pull_main = layer["k_cpu_ptr"] is not None and layer["v_cpu_ptr"] is not None and group_member_idx == 0
         if pull_main and len(p_main_block_ids) != len(d_main_ids):
             raise RuntimeError(

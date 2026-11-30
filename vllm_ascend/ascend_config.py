@@ -1391,6 +1391,9 @@ class SparseKVOffloadConfig:
     dram_size_per_dp_GB: int = 128
     # Page allocation for the A5 rank-local MemFabric pool.
     a5_host_pool_pages: Literal["giant", "ordinary"] = "giant"
+    a5_host_pool_scope: Literal["rank_local", "tp_shared"] = "rank_local"
+    # Local MemFabric store uses one port per DP group in TP-shared mode.
+    a5_shared_pool_port_base: int = 18500
     keep_device_kv_cache: bool = False
     topk: int = dataclasses.field(default=0, init=False)
     use_fused_overlap: bool = False
@@ -1401,6 +1404,8 @@ class SparseKVOffloadConfig:
             raise ValueError("sparse_kv_offload_config.topk_buffer_size must be positive")
         if self.dram_size_per_dp_GB <= 0:
             raise ValueError("sparse_kv_offload_config.dram_size_per_dp_GB must be positive")
+        if not 1 <= self.a5_shared_pool_port_base <= 65535:
+            raise ValueError("sparse_kv_offload_config.a5_shared_pool_port_base must be in [1, 65535]")
         return self
 
     @classmethod
@@ -1442,6 +1447,8 @@ class SparseKVOffloadConfig:
                 )
         if vllm_config.use_v2_model_runner:
             raise ValueError("Sparse KV offload doesn't support model_runner_v2 now.")
+        if self.a5_host_pool_scope == "tp_shared":
+            self._validate_a5_shared_pool(vllm_config)
 
         self.topk = vllm_config.model_config.hf_text_config.index_topk
         if self.topk_buffer_size < self.topk:
@@ -1449,6 +1456,27 @@ class SparseKVOffloadConfig:
                 "sparse_kv_offload_config.topk_buffer_size must be >= topk, "
                 f"got topk_buffer_size={self.topk_buffer_size}, topk={self.topk}"
             )
+
+    def _validate_a5_shared_pool(self, vllm_config: VllmConfig) -> None:
+        transfer = vllm_config.kv_transfer_config
+        if (
+            self.keep_device_kv_cache
+            or transfer is None
+            or not transfer.is_kv_consumer
+            or transfer.kv_connector != "SfaRemoteD2HConnector"
+        ):
+            raise ValueError("A5 TP-shared Host KV requires Decode-only SfaRemoteD2HConnector")
+        if not vllm_config.model_config.enforce_eager:
+            raise ValueError("A5 TP-shared Host KV requires --enforce-eager for cross-rank KV visibility")
+        parallel = vllm_config.parallel_config
+        if self.a5_shared_pool_port_base + parallel.data_parallel_size - 1 > 65535:
+            raise ValueError("A5 TP-shared Host KV store port exceeds TCP port range")
+        first_kv_port = transfer.kv_port
+        last_kv_port = first_kv_port + parallel.data_parallel_size * parallel.tensor_parallel_size - 1
+        first_pool_port = self.a5_shared_pool_port_base
+        last_pool_port = first_pool_port + parallel.data_parallel_size - 1
+        if first_pool_port <= last_kv_port and first_kv_port <= last_pool_port:
+            raise ValueError("A5 TP-shared Host KV store ports overlap SfaRemoteD2HConnector ports")
 
 
 _ASCEND_CONFIG: AscendConfig | None = None

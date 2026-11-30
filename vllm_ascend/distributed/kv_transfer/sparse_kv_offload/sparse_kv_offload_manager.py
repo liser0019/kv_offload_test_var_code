@@ -6,13 +6,6 @@ from zlib import adler32
 import numpy as np
 import torch
 import torch_npu
-
-with contextlib.suppress(Exception):
-    # we should remove this after memfabric.offload is merged to master and available in ci machine.
-    # Importing the package provisions an AICPU kernel on the fly, which raises its own
-    # ProvisioningError rather than ImportError when the CANN build toolchain is incomplete.
-    # Sparse KV offload is opt-in, so nothing here may abort worker startup.
-    from memfabric_hybrid import offload  # type: ignore
 from vllm.config import VllmConfig
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
@@ -37,6 +30,12 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_joint_lru i
 )
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_simt_lru import SparseKVSimtLru
 from vllm_ascend.utils import AscendDeviceType, bootstrap_custom_op_env, enable_custom_op, get_ascend_device_type
+
+offload = None
+with contextlib.suppress(Exception):
+    # Importing MemFabric may provision an AICPU kernel. Keep startup possible
+    # when offloading is disabled and the CANN build tools are unavailable.
+    from memfabric_hybrid import offload  # type: ignore
 
 # Main BF16 cache:
 # [k_cache, v_cache, k_cache_cpu, v_cache_cpu, topk_buffer_k, topk_buffer_v].
@@ -494,11 +493,9 @@ class SparseKVOffloadManager:
         protocol = extra.get("memfabric_transfer_protocol")
         return protocol.strip().lower() if isinstance(protocol, str) else protocol
 
-    def _validate_rank_local_pool_support(self) -> None:
+    def _validate_a5_pool_support(self) -> None:
         if self.use_fused_overlap:
-            raise NotImplementedError(
-                "Sparse KV fused-overlap offload still assumes one TP-shared Host pool and is not supported on A5"
-            )
+            raise NotImplementedError("Sparse KV fused-overlap offload is not supported by the A5 SIMT backend")
         protocol = self._get_memfabric_transfer_protocol(self.vllm_config)
         if self.vllm_config.kv_transfer_config is not None and protocol != "device_urma":
             raise ValueError(
@@ -506,19 +503,21 @@ class SparseKVOffloadManager:
                 'kv_connector_extra_config["memfabric_transfer_protocol"]="device_urma", '
                 f"got {protocol!r}"
             )
-        missing = [name for name in ("OFFLOAD_FLAG_GIANT_PAGE", "get_dva") if not hasattr(offload, name)]
+        pool_flag = "OFFLOAD_FLAG_ACL_SHARED_HOST" if self.a5_tp_shared_host_pool else "OFFLOAD_FLAG_GIANT_PAGE"
+        missing = [name for name in (pool_flag, "get_dva") if not hasattr(offload, name)]
         if missing:
             raise RuntimeError(
                 "Sparse KV offload on Atlas A5 requires a MemFabric build with "
-                f"rank-local URMA pool support, missing={missing}"
+                f"{self.sparse_kv_offload_config.a5_host_pool_scope} URMA pool support, missing={missing}"
             )
 
     def _initialize_offload_pool(self, pool_size_bytes: int) -> None:
+        if self.uses_simt_lru:
+            self._validate_a5_pool_support()
         config = offload.OffloadConfig()
         config.device_id = torch_npu.npu.current_device()
         config.reserve_size = pool_size_bytes
         if self.rank_local_host_pool:
-            self._validate_rank_local_pool_support()
             config.alloc_size = pool_size_bytes
             config.world_size = 1
             config.rank_id = 0
@@ -531,6 +530,11 @@ class SparseKVOffloadManager:
             config.world_size = self.tp_size
             config.rank_id = self.tp_rank
             config.scene = offload.Scene.SHARED
+            if self.a5_tp_shared_host_pool:
+                port = self.sparse_kv_offload_config.a5_shared_pool_port_base
+                port += self.vllm_config.parallel_config.data_parallel_rank
+                config.store_url = f"tcp://127.0.0.1:{port}"
+                config.flags = offload.OFFLOAD_FLAG_ACL_SHARED_HOST
         ret = offload.initialize(config)
         if ret != 0:
             raise RuntimeError(
@@ -539,15 +543,17 @@ class SparseKVOffloadManager:
                 f"rank_id={config.rank_id}, world_size={config.world_size}, size={pool_size_bytes}"
             )
         logger.info(
-            "Sparse KV offload initialized %s Host pool: device_id=%s, tp_rank=%s, size=%.2f GiB",
+            "Sparse KV offload initialized %s Host pool: device_id=%s, tp_rank=%s, "
+            "reserve_bytes=%d, requested_backing_bytes=%d",
             "rank-local URMA" if self.rank_local_host_pool else "TP-shared",
             config.device_id,
             self.tp_rank,
-            pool_size_bytes / (1 << 30),
+            config.reserve_size,
+            config.alloc_size,
         )
 
     def _device_pool_address(self, host_address: int, *, tensor_name: str) -> int:
-        if not self.rank_local_host_pool:
+        if not self.uses_simt_lru:
             return host_address
         device_address = int(offload.get_dva(host_address))
         if device_address == 0:
@@ -579,8 +585,12 @@ class SparseKVOffloadManager:
         self.topk = sparse_kv_offload_config.topk
         self.use_fused_overlap = sparse_kv_offload_config.use_fused_overlap
         self.device_type = get_ascend_device_type()
-        self.rank_local_host_pool = self.device_type == AscendDeviceType.A5
-        self.uses_simt_lru = self.rank_local_host_pool
+        self.uses_simt_lru = self.device_type == AscendDeviceType.A5
+        self.a5_tp_shared_host_pool = sparse_kv_offload_config.a5_host_pool_scope == "tp_shared"
+        if self.a5_tp_shared_host_pool and not self.uses_simt_lru:
+            raise ValueError("a5_host_pool_scope=tp_shared requires Atlas A5")
+        self.rank_local_host_pool = self.uses_simt_lru and not self.a5_tp_shared_host_pool
+        self._shared_pool_read_events: dict[str, torch_npu.npu.Event] = {}
 
         self.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
         self.max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
@@ -589,8 +599,10 @@ class SparseKVOffloadManager:
         if vllm_config.speculative_config is not None:
             decode_width += vllm_config.speculative_config.num_speculative_tokens
         self.decode_width = decode_width
-        self.uses_joint_plan = self.uses_simt_lru and not self.use_fused_overlap and supports_joint_plan(
-            decode_width, self.topk, self.topk_buffer_size, self.max_model_len
+        self.uses_joint_plan = (
+            self.uses_simt_lru
+            and not self.use_fused_overlap
+            and supports_joint_plan(decode_width, self.topk, self.topk_buffer_size, self.max_model_len)
         )
         self.max_num_topk_rows = min(
             self.max_num_tokens,
@@ -832,41 +844,45 @@ class SparseKVOffloadManager:
         hvas_k_tensor = torch.zeros([self.num_layers], dtype=torch.int64, device="npu")
         hvas_v_tensor = torch.zeros([self.num_layers], dtype=torch.int64, device="npu")
         block_lens_tensor = torch.zeros([self.num_layers, 2], dtype=torch.int64, device="npu")
-        shape_k_tensor = torch.zeros([4], dtype=torch.int64, device="npu")
-        shape_v_tensor = torch.zeros([4], dtype=torch.int64, device="npu")
+        shape_k_tensor = torch.zeros([self.num_layers, 4], dtype=torch.int64, device="npu")
+        shape_v_tensor = torch.zeros_like(shape_k_tensor)
         if self.tp_rank == 0:
             hvas_k, hvas_v, block_lens = self._collect_local_pool_metadata()
             hvas_k_tensor.copy_(torch.tensor(hvas_k, dtype=torch.int64, device="npu"))
             hvas_v_tensor.copy_(torch.tensor(hvas_v, dtype=torch.int64, device="npu"))
             block_lens_tensor.copy_(torch.tensor(block_lens, dtype=torch.int64, device="npu"))
-            shape_k_tensor.copy_(torch.tensor(self.k_caches_cpu[0].shape, dtype=torch.int64, device="npu"))
-            shape_v_tensor.copy_(torch.tensor(self.v_caches_cpu[0].shape, dtype=torch.int64, device="npu"))
+            shape_k_tensor.copy_(torch.tensor([list(cache.shape) for cache in self.k_caches_cpu], device="npu"))
+            shape_v_tensor.copy_(torch.tensor([list(cache.shape) for cache in self.v_caches_cpu], device="npu"))
         for tensor in (hvas_k_tensor, hvas_v_tensor, block_lens_tensor, shape_k_tensor, shape_v_tensor):
             self.tp_group.broadcast(tensor, src=0)
         self.hvas_k_bases = [int(value) for value in hvas_k_tensor.tolist()]
         self.hvas_v_bases = [int(value) for value in hvas_v_tensor.tolist()]
         self.cpu_block_lens = [tuple(map(int, row)) for row in block_lens_tensor.tolist()]
-        if self.use_fused_overlap and self.tp_rank != 0:
-            cpu_k_shape = [int(value) for value in shape_k_tensor.tolist()]
-            cpu_v_shape = [int(value) for value in shape_v_tensor.tolist()]
-            self.k_caches_cpu = [self._restore_bfloat16_tensor(ptr, cpu_k_shape) for ptr in self.hvas_k_bases]
-            self.v_caches_cpu = [self._restore_bfloat16_tensor(ptr, cpu_v_shape) for ptr in self.hvas_v_bases]
+        if (self.use_fused_overlap or self.a5_tp_shared_host_pool) and self.tp_rank != 0:
+            self.k_caches_cpu = [
+                self._restore_bfloat16_tensor(ptr, shape)
+                for ptr, shape in zip(self.hvas_k_bases, shape_k_tensor.tolist(), strict=True)
+            ]
+            self.v_caches_cpu = [
+                self._restore_bfloat16_tensor(ptr, shape)
+                for ptr, shape in zip(self.hvas_v_bases, shape_v_tensor.tolist(), strict=True)
+            ]
 
     def _initialize_pool_address_tables(self) -> None:
         if self.rank_local_host_pool:
             self.hvas_k_bases, self.hvas_v_bases, self.cpu_block_lens = self._collect_local_pool_metadata()
-            self.dvas_k_bases = [
-                self._device_pool_address(address, tensor_name=f"k_cache_cpu[{layer_id}]")
-                for layer_id, address in enumerate(self.hvas_k_bases)
-            ]
-            self.dvas_v_bases = [
-                self._device_pool_address(address, tensor_name=f"v_cache_cpu[{layer_id}]")
-                for layer_id, address in enumerate(self.hvas_v_bases)
-            ]
-            return
-        self._broadcast_shared_pool_metadata()
-        self.dvas_k_bases = list(self.hvas_k_bases)
-        self.dvas_v_bases = list(self.hvas_v_bases)
+        else:
+            # The ACL shared pool maps its backing at the same HVA on every
+            # rank. Its DVA is still looked up in the current device context.
+            self._broadcast_shared_pool_metadata()
+        self.dvas_k_bases = [
+            self._device_pool_address(address, tensor_name=f"k_cache_cpu[{layer_id}]")
+            for layer_id, address in enumerate(self.hvas_k_bases)
+        ]
+        self.dvas_v_bases = [
+            self._device_pool_address(address, tensor_name=f"v_cache_cpu[{layer_id}]")
+            for layer_id, address in enumerate(self.hvas_v_bases)
+        ]
 
     def _initialize_simt_lru_backend(self, device: torch.device) -> None:
         host_num_blocks = int(self.k_caches_cpu[0].shape[0])
@@ -990,7 +1006,7 @@ class SparseKVOffloadManager:
         self.addr_k_bases: list[int] = [t.data_ptr() for t in self.topk_buffers_k]
         self.addr_v_bases: list[int] = [t.data_ptr() for t in self.topk_buffers_v]
         self._initialize_pool_address_tables()
-        if self.rank_local_host_pool:
+        if self.uses_simt_lru:
             self._initialize_simt_lru_backend(device)
             return
         self._onload_topk_kv_impl = self._onload_topk_kv_cpu_backend
@@ -1220,6 +1236,24 @@ class SparseKVOffloadManager:
         has_prefill: bool = False,
         capturing: bool = False,
     ) -> None:
+        if self.a5_tp_shared_host_pool and self.tp_size > 1:
+            if capturing:
+                raise RuntimeError("A5 TP-shared Host KV writeback requires eager execution")
+            # A later MTP step can overwrite the previous window on this same
+            # layer. Drain its readers on all devices before TP0 changes it.
+            previous_reads = self._shared_pool_read_events.get(layer_name)
+            if previous_reads is not None:
+                previous_reads.synchronize()
+            self.tp_group.barrier()
+            if self.tp_rank == 0:
+                self._offload_new_kv_on_current_stream(
+                    layer_name, slot_mapping, k_cache_cpu, v_cache_cpu, k_cache_npu, v_cache_npu, k, v, has_prefill
+                )
+                self._npu_runtime.current_stream().synchronize()
+            # The current query may select a token written immediately above.
+            self.tp_group.barrier()
+            return
+
         if not has_prefill and k is not None and v is not None and self.use_fused_overlap:
             layer_id = self._get_offload_layer_id(layer_name)
             self.current_kv_by_layer[layer_id] = (k, v)
@@ -1368,7 +1402,7 @@ class SparseKVOffloadManager:
         skip_topk: bool = False,
         query_ends: torch.Tensor | None = None,
     ):
-        return self._onload_topk_kv_impl(
+        result = self._onload_topk_kv_impl(
             layer_name,
             num_tokens,
             num_reqs,
@@ -1383,6 +1417,13 @@ class SparseKVOffloadManager:
             skip_topk,
             **({"query_ends": query_ends} if self.uses_joint_plan else {}),
         )
+        if self.a5_tp_shared_host_pool and self.tp_size > 1:
+            event = self._shared_pool_read_events.get(layer_name)
+            if event is None:
+                event = self._npu_runtime.Event()
+                self._shared_pool_read_events[layer_name] = event
+            event.record(self._npu_runtime.current_stream())
+        return result
 
     def _onload_topk_kv_simt(
         self,

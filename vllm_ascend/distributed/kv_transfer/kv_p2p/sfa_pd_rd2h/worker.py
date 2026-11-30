@@ -3,9 +3,8 @@
 """Worker side of the decode-offload SFA Remote D2H connector.
 
 D (``kv_consumer``): binds to :class:`SparseKVOffloadManager`'s CPU KV pool and
-receives indexer KV into rank-local HBM. A3 ranks pull disjoint parts into one
-TP-shared pool. A5 ranks each pull the full main MLA KV into their own mapped
-Host pool. Decode KV is written directly to the same pool.
+receives indexer KV into rank-local HBM. Ranks with a shared pool pull disjoint
+parts of the main MLA KV. Ranks with private pools each pull the full main KV.
 
 P (``kv_producer``): registers its HBM KV with memfabric and runs a pull-mode
 sending thread that notifies D to read (no RDMA push). A per-layer
@@ -351,7 +350,7 @@ class SFAPDRD2HConsumerWorker:
         self._main_block_lens = self.offload_manager.cpu_block_lens
         if len(self._main_block_lens) != len(main_names):
             raise RuntimeError("SparseKVOffloadManager shared CPU block-size/layer count mismatch")
-        if self.tp_rank == 0 or self.offload_manager.rank_local_host_pool:
+        if self.tp_rank == 0 or self.offload_manager.uses_simt_lru:
             if len(k_caches_cpu) != len(main_names) or len(v_caches_cpu) != len(main_names):
                 raise RuntimeError("SparseKVOffloadManager CPU pool/layer count mismatch")
             self._cpu_pools = list(zip(k_caches_cpu, v_caches_cpu))
@@ -410,8 +409,8 @@ class SFAPDRD2HConsumerWorker:
         # registered with smem_trans. Register HVA for the Host pool; DVA is
         # reserved for the AIV offload operators that promote KV into HBM.
         self._ensure_engine()
-        if self.offload_manager.rank_local_host_pool:
-            self._register_rank_local_pull_destinations()
+        if self.offload_manager.uses_simt_lru:
+            self._register_urma_pull_destinations()
         read_state = self._build_consumer_read_state()
         # Start MembPullReadThread (ZMQ ROUTER + memfabric read)
         self._mf_read_thread = MembPullReadThread(
@@ -436,7 +435,7 @@ class SFAPDRD2HConsumerWorker:
             pool_scope,
         )
 
-    def _register_rank_local_pull_destinations(self) -> None:
+    def _register_urma_pull_destinations(self) -> None:
         destinations = {
             "main_cpu": self._cpu_pools,
             "indexer": self._indexer_tensors,

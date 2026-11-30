@@ -1,5 +1,46 @@
 # Layerwise and Sparse KV Cache Offloading Guide
 
+## Experimental A5 TP-shared Host pool
+
+The A5 sparse Decode path defaults to a private Host pool on each TP rank. In
+the TP-shared mode, Decode TP0 allocates one physical pool for main MLA KV. All
+Decode ranks map it, pull disjoint Prefill blocks into it, and use their own
+device addresses for miss refill. The Indexer KV and resident cache stay local
+to each NPU.
+
+Use the A5 shared-pool MemFabric build exporting
+`offload.OFFLOAD_FLAG_ACL_SHARED_HOST` and `offload.get_dva`. Decode TP workers
+must share one host and its `/dev/shm` mount. The backing rounds up to GiB and
+requires enough free tmpfs space and Host RAM. The MemFabric prototype requires
+Linux newer than 5.10. Provide the local Device URMA rootinfo for all selected
+cards, using `MF_ROOTINFO_OVERRIDE` if the system rootinfo is absent.
+
+On Decode, start with `--enforce-eager` and the existing
+`SfaRemoteD2HConnector` configuration with `transfer_backend=memfabric` and
+`memfabric_transfer_protocol=device_urma`. In `--additional-config`, set:
+
+```json
+{
+  "sparse_kv_offload_config": {
+    "enabled": true,
+    "a5_host_pool_scope": "tp_shared",
+    "a5_shared_pool_port_base": 18500,
+    "dram_size_per_dp_GB": 1,
+    "topk_buffer_size": 8192,
+    "keep_device_kv_cache": false,
+    "use_fused_overlap": false
+  }
+}
+```
+
+This example is for the reduced-layer GLM MTP3 smoke test. Use the production
+memory budget for a full model. Use a free consecutive store-port range,
+starting at `a5_shared_pool_port_base`, with one port per DP group. To compare
+with private pools, set `a5_host_pool_scope=rank_local` with the other settings
+fixed. The eager-only shared implementation waits at each layer before an MTP
+rewrite and before peers read the new rows. Measure this cost separately from
+the capacity benefit.
+
 This guide explains how to configure:
 
 - Layerwise KV cache offloading during the Prefill phase
@@ -247,7 +288,7 @@ On A5 nodes, add `"memfabric_transfer_protocol": "device_urma"` to
 | Parameter | Description |
 | :--- | :--- |
 | `topk_buffer_size` | Device hot-buffer size. It must be at least `index_topk` and divisible by `block_size`. Twice `index_topk` is a practical starting point. |
-| `dram_size_per_dp_GB` | Host memory reserved per DP rank. It must hold the full KV cache. TP ranks share this pool. |
+| `dram_size_per_dp_GB` | Capacity limit for each Host pool. A3 and A5 `tp_shared` use one pool per DP rank. A5 `rank_local` uses one pool per TP rank. |
 | `keep_device_kv_cache` | Debug-only option that retains the full device KV cache. Keep it `false` in production. |
 
 ## 4. Start the P/D Proxy
