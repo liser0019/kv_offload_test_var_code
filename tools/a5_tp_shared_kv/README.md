@@ -93,8 +93,10 @@ change TopK hit rates and MTP acceptance compared with production traffic.
 ## A5 cross-layer KV prefetch
 
 With the GLM-5.2 Joint Plan path, a shared Indexer group's routed expert down
-projection can overlap the next layer's stable historical KV load. Enable it
-in the existing Decode service's `sparse_kv_offload_config`:
+projection can overlap the next layer's stable historical KV load. For the
+benchmark launcher, append `--layer-prefetch` to the existing
+`start-decode-bench.sh on` command. For a custom Decode service, set these fields
+in its `sparse_kv_offload_config`:
 
 ```json
 {
@@ -110,10 +112,12 @@ must be installed together.
 
 For a comparison, use the same Offload-on model, input KV, maximum batch,
 parallel topology, and non-breakable `FULL_DECODE_ONLY` settings on both runs.
-Toggle only `enable_layer_prefetch`. The default is false. Check the startup
-message reporting the number of IndexShare edges before measuring. Group heads
-and edges without a routed expert down call continue to load on the main
-stream. Compare output token IDs and MTP accepted token counts before
+Toggle only `enable_layer_prefetch`. The default is false. After capture, check
+`Captured cross-layer KV prefetch` for the MoE path, the number of side-stream
+history copies, and the number of shared layers captured with a serial copy.
+The initial count of IndexShare edges describes eligible layer pairs. Group
+heads and paths without a routed expert down call, such as FusedMC2, load on
+the main stream. Compare output token IDs and MTP accepted token counts before
 comparing Decode TPS and TPOT. In the device trace, look for the next layer's
 `SparseKvTransfer` on a side stream during the routed expert grouped matmul.
 

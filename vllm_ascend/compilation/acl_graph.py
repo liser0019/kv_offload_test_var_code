@@ -115,7 +115,9 @@ class ACLGraphWrapper:
         assert self.runtime_mode != CUDAGraphMode.NONE
 
         self.compilation_config = vllm_config.compilation_config
-        self.enable_super_kernel = get_ascend_config().ascend_compilation_config.enable_super_kernel
+        ascend_config = get_ascend_config()
+        self.enable_super_kernel = ascend_config.ascend_compilation_config.enable_super_kernel
+        self.enable_layer_prefetch = ascend_config.sparse_kv_offload_config.enable_layer_prefetch
 
         self.first_run_finished = False
         self.is_debugging_mode = envs.VLLM_LOGGING_LEVEL == "DEBUG"
@@ -199,6 +201,14 @@ class ACLGraphWrapper:
                 from vllm.model_executor.offloader.base import get_offloader
 
                 get_offloader().sync_prev_onload()
+                if self.runtime_mode == CUDAGraphMode.FULL and self.enable_layer_prefetch is True:
+                    from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
+                        log_sparse_kv_layer_prefetch_capture,
+                    )
+
+                    stack.enter_context(
+                        log_sparse_kv_layer_prefetch_capture(batch_descriptor, getattr(_EXTRA_CTX, "moe_comm_type", None))
+                    )
                 forward_context.capturing = True
                 try:
                     with torch.npu.graph(aclgraph, pool=self.graph_pool):

@@ -2058,8 +2058,31 @@ def get_sparse_kv_offload_manager():
     return _SPARSE_KV_OFFLOAD_MANAGER
 
 
-def prefetch_sparse_kv_before_moe_down(layer: torch.nn.Module) -> None:
+def prefetch_sparse_kv_before_moe_down(layer: torch.nn.Module, before_gmm2_event: torch_npu.npu.Event) -> None:
     manager = _SPARSE_KV_OFFLOAD_MANAGER
     if manager is not None and manager._layer_prefetch is not None:
-        layer_name = getattr(layer, "layer_name", None) or getattr(layer, "prefix", "")
-        manager._layer_prefetch.before_down(layer_name)
+        layer_name = getattr(layer, "layer_name", None)
+        if not isinstance(layer_name, str) or not layer_name:
+            layer_name = getattr(layer, "prefix", "")
+        manager._layer_prefetch.before_down(layer_name, before_gmm2_event)
+
+
+@contextlib.contextmanager
+def log_sparse_kv_layer_prefetch_capture(batch_descriptor, moe_comm_type):
+    manager = _SPARSE_KV_OFFLOAD_MANAGER
+    prefetch = manager._layer_prefetch if manager is not None else None
+    if prefetch is None:
+        yield
+        return
+
+    with prefetch.collect_capture_stats() as stats:
+        yield
+    logger.info(
+        "Captured cross-layer KV prefetch: batch=%s, moe=%s, history_copies=%d, serial_shared_copies=%d.",
+        batch_descriptor,
+        getattr(moe_comm_type, "name", moe_comm_type),
+        stats.history_copies,
+        stats.serial_copies,
+    )
+    if stats.serial_copies and not stats.history_copies:
+        logger.warning("No cross-layer KV prefetch was captured. Check the selected MoE path and GMM2 layer binding.")

@@ -53,6 +53,12 @@ def apply_moe_mlp(
         hidden_states, act_out_scale = quant_method.apply_act_quant(mlp_compute_input, hidden_states)
 
     before_gmm2_evt = torch.npu.current_stream().record_event()
+    if getattr(quant_method, "enable_layer_prefetch", False) is True and mlp_compute_input.layer is not None:
+        from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
+            prefetch_sparse_kv_before_moe_down,
+        )
+
+        prefetch_sparse_kv_before_moe_down(mlp_compute_input.layer, before_gmm2_evt)
     hidden_states = quant_method.apply_gmm2(mlp_compute_input, hidden_states, act_out_scale)
     return hidden_states, before_gmm2_evt
 

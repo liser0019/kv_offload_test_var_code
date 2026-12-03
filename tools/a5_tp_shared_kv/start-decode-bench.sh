@@ -1,11 +1,19 @@
 #!/usr/bin/env bash
 set -eo pipefail
 
-if (( $# != 4 )) || [[ $1 != off && $1 != on ]]; then
-    echo "Usage: $0 {off|on} RUNBOOK_DIR PHYSICAL_DEVICE_LIST FULL_OR_REDUCED_MODEL" >&2
+if (( $# < 4 || $# > 5 )) || [[ $1 != off && $1 != on ]] || [[ ${5:-} != "" && ${5:-} != --layer-prefetch ]]; then
+    echo "Usage: $0 {off|on} RUNBOOK_DIR PHYSICAL_DEVICE_LIST FULL_OR_REDUCED_MODEL [--layer-prefetch]" >&2
     exit 2
 fi
 mode=$1
+layer_prefetch=false
+if [[ ${5:-} == --layer-prefetch ]]; then
+    if [[ $mode != on ]]; then
+        echo "--layer-prefetch requires Offload=on" >&2
+        exit 2
+    fi
+    layer_prefetch=true
+fi
 runbook=$(cd -- "$2" && pwd)
 devices=$3
 model=$4
@@ -53,11 +61,11 @@ print(json.dumps({
 }))
 PY
 )
-additional=$("$ENV_ROOT/bin/python" -S - "$mode" "${HOST_POOL_GB:-8}" "${A5_POOL_PORT_BASE:-18500}" "$capacity" <<'PY'
+additional=$("$ENV_ROOT/bin/python" -S - "$mode" "${HOST_POOL_GB:-8}" "${A5_POOL_PORT_BASE:-18500}" "$capacity" "$layer_prefetch" <<'PY'
 import json
 import sys
 
-mode, host_gb, port, capacity = sys.argv[1:]
+mode, host_gb, port, capacity, layer_prefetch = sys.argv[1:]
 print(json.dumps({"sparse_kv_offload_config": {
     "enabled": mode == "on",
     "keep_device_kv_cache": False,
@@ -66,6 +74,7 @@ print(json.dumps({"sparse_kv_offload_config": {
     "dram_size_per_dp_GB": int(host_gb),
     "topk_buffer_size": int(capacity),
     "use_fused_overlap": False,
+    "enable_layer_prefetch": layer_prefetch == "true",
 }}))
 PY
 )

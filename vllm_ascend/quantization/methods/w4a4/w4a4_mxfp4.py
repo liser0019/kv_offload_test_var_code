@@ -367,12 +367,6 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
     def apply_gmm2(self, mlp_compute_input: MoEMlpComputeInput, hidden_states, act_out_scale):
         layer = mlp_compute_input.layer
         assert layer is not None
-        if self.enable_layer_prefetch:
-            from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
-                prefetch_sparse_kv_before_moe_down,
-            )
-
-            prefetch_sparse_kv_before_moe_down(layer)
         input_dtype = mlp_compute_input.hidden_states.dtype
         use_bf16 = input_dtype in [torch.bfloat16, torch.uint8, torch.float4_e2m1fn_x2]
         output_dtype = (
