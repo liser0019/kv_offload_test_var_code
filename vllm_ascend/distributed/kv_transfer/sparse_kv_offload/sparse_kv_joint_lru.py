@@ -107,6 +107,7 @@ class SparseKVJointLru:
         host_v_bases,
         current_slots,
         device,
+        enable_layer_prefetch=False,
     ):
         self.width, self.topk, self.capacity = width, topk, capacity
         self.max_token, self.block_size, self.host_blocks = max_token, block_size, host_num_blocks
@@ -140,6 +141,8 @@ class SparseKVJointLru:
         self.miss_tokens = torch.empty((rows, topk), dtype=torch.int32, device=device)
         self.miss_slots = torch.empty_like(self.miss_tokens)
         self.descriptors = None
+        self.enable_layer_prefetch = enable_layer_prefetch
+        self.transfer_stable_prefix_lens = None
 
     def plan_and_transfer(
         self,
@@ -222,6 +225,8 @@ class SparseKVJointLru:
             self.requests[:reqs],
             ordered.new_full((1,), reqs),
         )
+        if self.enable_layer_prefetch:
+            self.transfer_stable_prefix_lens = stable.view(reqs, self.width)
         self.transfer_reused_plan(
             layer_id=layer_id,
             block_table=block_table,
@@ -246,3 +251,27 @@ class SparseKVJointLru:
             resident_v,
             *self.transfer_attrs,
         )
+
+    def transfer_reused_plan_subset(self, layer_id, block_table, resident_k, resident_v, mode, aiv_blocks, *, stream=None):
+        stable = self.transfer_stable_prefix_lens
+        if self.descriptors is None or stable is None:
+            raise RuntimeError("Partitioned Sparse KV Transfer requires the IndexShare owner's Plan")
+        counts, tokens, slots, requests, active = self.descriptors
+        torch.ops._C_ascend.npu_sparse_kv_transfer_subset(
+            counts,
+            tokens,
+            slots,
+            requests,
+            block_table,
+            self.host_bases[layer_id],
+            active,
+            stable,
+            resident_k,
+            resident_v,
+            *self.transfer_attrs,
+            int(mode),
+            aiv_blocks,
+        )
+        if stream is not None:
+            for tensor in (block_table, active, stable):
+                tensor.record_stream(stream)

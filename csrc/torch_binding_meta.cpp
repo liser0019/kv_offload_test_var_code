@@ -138,6 +138,14 @@ void npu_sparse_kv_transfer_meta(
     int64_t, int64_t, int64_t, int64_t, int64_t, int64_t)
 {
 }
+
+void npu_sparse_kv_transfer_subset_meta(
+    const at::Tensor &, const at::Tensor &, const at::Tensor &,
+    const at::Tensor &, const at::Tensor &, const at::Tensor &,
+    const at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &,
+    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t)
+{
+}
 #endif
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> grouped_matmul_swiglu_quant(
@@ -2222,6 +2230,8 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
              &vllm_ascend::meta::npu_sparse_kv_plan_transfer_meta);
     ops.impl("npu_sparse_kv_transfer",
              &vllm_ascend::meta::npu_sparse_kv_transfer_meta);
+    ops.impl("npu_sparse_kv_transfer_subset",
+             &vllm_ascend::meta::npu_sparse_kv_transfer_subset_meta);
 #endif
     ops.impl("npu_sparse_attention_score_prefill",
              &vllm_ascend::meta::npu_sparse_attention_score_prefill_meta);

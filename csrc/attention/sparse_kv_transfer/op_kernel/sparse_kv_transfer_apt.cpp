@@ -10,7 +10,10 @@ namespace {
 
 constexpr uint32_t TRANSFER_BUFFER_COUNT = 2U;
 constexpr uint32_t TRANSFER_CHUNK_BYTES = 16U * 1024U;
+constexpr uint32_t PREFETCH_CHUNK_BYTES = 1024U;  // One GLM MLA K row.
+enum class CopyMode { All, History, Tail };
 static_assert(TRANSFER_CHUNK_BYTES % 32U == 0U, "UB chunk must be 32-byte aligned");
+static_assert(PREFETCH_CHUNK_BYTES % 32U == 0U, "UB chunk must be 32-byte aligned");
 
 struct SparseKvTransferTilingData {
   int64_t maxRows;
@@ -22,6 +25,7 @@ struct SparseKvTransferTilingData {
   int32_t blockSize;
   int32_t tokenSizeBytesK;
   int32_t tokenSizeBytesV;
+  int32_t queryWidth;
 };
 
 class SparseKvTransferRuntimeKernel {
@@ -30,7 +34,7 @@ class SparseKvTransferRuntimeKernel {
                               GM_ADDR blockTable, GM_ADDR hostCacheBases, GM_ADDR deviceKBase, GM_ADDR deviceVBase,
                               int64_t numRows, int64_t maxRequests, int64_t topk, int64_t capacity,
                               int64_t maxNumBlocks, int64_t hostNumBlocks, int32_t blockSize, int32_t tokenSizeBytesK,
-                              int32_t tokenSizeBytesV) {
+                              int32_t tokenSizeBytesV, GM_ADDR stablePrefixLens, int32_t queryWidth) {
     aivNum_ = AscendC::GetBlockNum();
     aivIndex_ = AscendC::GetBlockIdx();
     missCount_ = reinterpret_cast<__gm__ int32_t*>(missCount);
@@ -38,6 +42,8 @@ class SparseKvTransferRuntimeKernel {
     missSlots_ = reinterpret_cast<__gm__ int32_t*>(missSlots);
     tokenToReq_ = reinterpret_cast<__gm__ int32_t*>(tokenToReq);
     blockTable_ = reinterpret_cast<__gm__ int32_t*>(blockTable);
+    stablePrefixLens_ = reinterpret_cast<__gm__ const int32_t*>(stablePrefixLens);
+    queryWidth_ = queryWidth;
     const __gm__ int64_t* bases = reinterpret_cast<__gm__ int64_t*>(hostCacheBases);
     hostKBase_ = static_cast<uint64_t>(bases[0]);
     hostVBase_ = static_cast<uint64_t>(bases[1]);
@@ -55,13 +61,15 @@ class SparseKvTransferRuntimeKernel {
     blockBytesK_ = static_cast<uint64_t>(blockSize) * tokenSizeBytesK;
     blockBytesV_ = static_cast<uint64_t>(blockSize) * tokenSizeBytesV;
 
-    pipe_.InitBuffer(copyQueue_, TRANSFER_BUFFER_COUNT, TRANSFER_CHUNK_BYTES);
     head_ = 0U;
     tail_ = 0U;
     pending_ = 0U;
   }
 
+  template<CopyMode mode>
   __aicore__ inline void Process() {
+    constexpr uint32_t chunkBytes = mode == CopyMode::All ? TRANSFER_CHUNK_BYTES : PREFETCH_CHUNK_BYTES;
+    pipe_.InitBuffer(copyQueue_, TRANSFER_BUFFER_COUNT, chunkBytes);
     uint32_t prefixMod = 0U;
     for (int64_t row = 0; row < numRows_; ++row) {
       int32_t count = missCount_[row];
@@ -78,11 +86,33 @@ class SparseKvTransferRuntimeKernel {
         continue;
       }
       const int64_t rowBlockBase = static_cast<int64_t>(request) * maxNumBlocks_;
+      int32_t stableEnd = 0;
+      if constexpr (mode != CopyMode::All) {
+        if (count == 0) {
+          continue;
+        }
+        const auto* stable = stablePrefixLens_ + static_cast<int64_t>(request) * queryWidth_;
+        stableEnd = stable[0];
+        for (int32_t lane = 1; lane < queryWidth_; ++lane) {
+          const int32_t limit = stable[lane];
+          stableEnd = limit < stableEnd ? limit : stableEnd;
+        }
+      }
 
       for (int64_t index = first; index < count; index += aivNum_) {
         const int32_t token = missTokens_[rowMissBase + index];
+        if (token < 0) {
+          continue;
+        }
+        if constexpr (mode != CopyMode::All) {
+          // Plan invalidates old hits in the verification window. Its new
+          // descriptors at and after stableEnd must wait for this layer's KV writeback.
+          if ((token < stableEnd) != (mode == CopyMode::History)) {
+            continue;
+          }
+        }
         const int32_t slot = missSlots_[rowMissBase + index];
-        if (token < 0 || slot < 0 || static_cast<int64_t>(slot) >= capacity_) {
+        if (slot < 0 || static_cast<int64_t>(slot) >= capacity_) {
           continue;
         }
         const int32_t blockId = token / blockSize_;
@@ -102,8 +132,8 @@ class SparseKvTransferRuntimeKernel {
         const uint64_t destinationK = deviceKBase_ + linearSlot * tokenSizeBytesK_;
         const uint64_t destinationV = deviceVBase_ + linearSlot * tokenSizeBytesV_;
 
-        CopyBytes(sourceK, destinationK, static_cast<uint32_t>(tokenSizeBytesK_));
-        CopyBytes(sourceV, destinationV, static_cast<uint32_t>(tokenSizeBytesV_));
+        CopyBytes<chunkBytes>(sourceK, destinationK, static_cast<uint32_t>(tokenSizeBytesK_));
+        CopyBytes<chunkBytes>(sourceV, destinationV, static_cast<uint32_t>(tokenSizeBytesV_));
       }
     }
     while (pending_ != 0U) {
@@ -113,11 +143,12 @@ class SparseKvTransferRuntimeKernel {
   }
 
  private:
+  template<uint32_t chunkBytes>
   __aicore__ inline void CopyBytes(uint64_t source, uint64_t destination, uint32_t bytes) {
     uint32_t offset = 0U;
     while (offset < bytes) {
       const uint32_t remaining = bytes - offset;
-      const uint32_t chunk = remaining < TRANSFER_CHUNK_BYTES ? remaining : TRANSFER_CHUNK_BYTES;
+      const uint32_t chunk = remaining < chunkBytes ? remaining : chunkBytes;
       SubmitChunk(source + offset, destination + offset, chunk);
       offset += chunk;
     }
@@ -167,6 +198,8 @@ class SparseKvTransferRuntimeKernel {
   __gm__ int32_t* missSlots_ = nullptr;
   __gm__ int32_t* tokenToReq_ = nullptr;
   __gm__ int32_t* blockTable_ = nullptr;
+  __gm__ const int32_t* stablePrefixLens_ = nullptr;
+  int32_t queryWidth_ = 0;
   uint64_t hostKBase_ = 0U;
   uint64_t hostVBase_ = 0U;
   uint64_t deviceKBase_ = 0U;
@@ -188,7 +221,8 @@ class SparseKvTransferRuntimeKernel {
 
 extern "C" __global__ __aicore__ void sparse_kv_transfer(GM_ADDR missCount, GM_ADDR missTokens, GM_ADDR missSlots,
                                                          GM_ADDR tokenToReq, GM_ADDR blockTable, GM_ADDR hostCacheBases,
-                                                         GM_ADDR activeRows, GM_ADDR residentK, GM_ADDR residentV,
+                                                         GM_ADDR activeRows, GM_ADDR stablePrefixLens,
+                                                         GM_ADDR residentK, GM_ADDR residentV,
                                                          GM_ADDR workspace, GM_ADDR tiling) {
   (void)workspace;
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
@@ -201,6 +235,13 @@ extern "C" __global__ __aicore__ void sparse_kv_transfer(GM_ADDR missCount, GM_A
   SparseKvTransferRuntimeKernel kernel;
   kernel.Init(missCount, missTokens, missSlots, tokenToReq, blockTable, hostCacheBases, residentK, residentV, numRows,
               tilingData.maxRequests, tilingData.topk, tilingData.capacity, tilingData.maxNumBlocks,
-              tilingData.hostNumBlocks, tilingData.blockSize, tilingData.tokenSizeBytesK, tilingData.tokenSizeBytesV);
-  kernel.Process();
+              tilingData.hostNumBlocks, tilingData.blockSize, tilingData.tokenSizeBytesK, tilingData.tokenSizeBytesV,
+              stablePrefixLens, tilingData.queryWidth);
+  if (TILING_KEY_IS(1)) {
+    kernel.Process<CopyMode::History>();
+  } else if (TILING_KEY_IS(2)) {
+    kernel.Process<CopyMode::Tail>();
+  } else if (TILING_KEY_IS(0)) {
+    kernel.Process<CopyMode::All>();
+  }
 }

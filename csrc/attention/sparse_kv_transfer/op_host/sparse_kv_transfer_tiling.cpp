@@ -25,8 +25,9 @@ ge::graphStatus Fail(gert::TilingContext* context, const char* message) {
 static ge::graphStatus SparseKvTransferTiling(gert::TilingContext* context) {
   const gert::StorageShape* missShape = context->GetInputShape(0);
   const gert::StorageShape* blockTableShape = context->GetInputShape(4);
+  const gert::StorageShape* stableShape = context->GetInputShape(7);
   const auto* attrs = context->GetAttrs();
-  if (missShape == nullptr || blockTableShape == nullptr || attrs == nullptr) {
+  if (missShape == nullptr || blockTableShape == nullptr || stableShape == nullptr || attrs == nullptr) {
     return Fail(context, "SparseKvTransfer requires shapes and attributes");
   }
   const gert::Shape& missOrigin = missShape->GetOriginShape();
@@ -44,12 +45,29 @@ static ge::graphStatus SparseKvTransferTiling(gert::TilingContext* context) {
   const int64_t hostNumBlocks = *attrs->GetInt(3);
   const int64_t tokenSizeBytesK = *attrs->GetInt(4);
   const int64_t tokenSizeBytesV = *attrs->GetInt(5);
+  const int64_t copyMode = *attrs->GetInt(6);  // 0: all, 1: history, 2: tail.
+  const int64_t aivBlocks = *attrs->GetInt(7);
   if (maxRows <= 0 || maxRequests <= 0 || maxNumBlocks <= 0 || topk <= 0 || capacity <= 0 || blockSize <= 0 ||
       hostNumBlocks <= 0 || tokenSizeBytesK <= 0 || tokenSizeBytesV <= 0) {
     return Fail(context, "SparseKvTransfer received a non-positive shape or attribute");
   }
   if (tokenSizeBytesK > std::numeric_limits<int32_t>::max() || tokenSizeBytesV > std::numeric_limits<int32_t>::max()) {
     return Fail(context, "SparseKvTransfer token size exceeds int32 kernel limits");
+  }
+
+  if (copyMode < 0 || copyMode > 2 || aivBlocks <= 0 || aivBlocks > TRANSFER_BLOCKS) {
+    return Fail(context, "SparseKvTransfer received an invalid copy mode or AIV limit");
+  }
+
+  int32_t queryWidth = 0;
+  if (copyMode != 0) {
+    // Partitioned transfer uses compact Joint Plan descriptor rows indexed by request.
+    const auto& stable = stableShape->GetOriginShape();
+    if (stable.GetDimNum() != 2 || stable.GetDim(0) != maxRows || maxRows != maxRequests ||
+        stable.GetDim(1) < 1 || stable.GetDim(1) > 8) {
+      return Fail(context, "Partitioned SparseKvTransfer requires stable prefixes shaped [requests, query_width]");
+    }
+    queryWidth = static_cast<int32_t>(stable.GetDim(1));
   }
 
   SparseKvTransferTilingData tiling;
@@ -62,17 +80,19 @@ static ge::graphStatus SparseKvTransferTiling(gert::TilingContext* context) {
   tiling.set_blockSize(static_cast<int32_t>(blockSize));
   tiling.set_tokenSizeBytesK(static_cast<int32_t>(tokenSizeBytesK));
   tiling.set_tokenSizeBytesV(static_cast<int32_t>(tokenSizeBytesV));
+  tiling.set_queryWidth(queryWidth);
 
   auto platformInfo = context->GetPlatformInfo();
   if (platformInfo == nullptr) {
     return Fail(context, "SparseKvTransfer cannot query platform information");
   }
   const platform_ascendc::PlatformAscendC platform(platformInfo);
-  const uint32_t blockDim = std::min<uint32_t>(TRANSFER_BLOCKS, platform.GetCoreNumAiv());
+  const uint32_t blockDim = std::min<uint32_t>(static_cast<uint32_t>(aivBlocks), platform.GetCoreNumAiv());
   if (blockDim == 0) {
     return Fail(context, "SparseKvTransfer found zero AIV cores");
   }
   context->SetBlockDim(blockDim);
+  context->SetTilingKey(static_cast<uint64_t>(copyMode));
   size_t* workspaceSize = context->GetWorkspaceSizes(1);
   workspaceSize[0] = platform.GetLibApiWorkSpaceSize();
   tiling.SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());

@@ -89,3 +89,37 @@ fingerprints, preemptions, and MTP counts when the server exposes them. It
 reports Decode-window output TPS with synthetic KV. This
 excludes real Prefill and P/D transfer, and the synthetic Indexer inputs can
 change TopK hit rates and MTP acceptance compared with production traffic.
+
+## A5 cross-layer KV prefetch
+
+With the GLM-5.2 Joint Plan path, a shared Indexer group's routed expert down
+projection can overlap the next layer's stable historical KV load. Enable it
+in the existing Decode service's `sparse_kv_offload_config`:
+
+```json
+{
+  "enable_layer_prefetch": true,
+  "layer_prefetch_aiv_blocks": 32
+}
+```
+
+Rebuild both the A5 operator package and the PyTorch extension from the same
+commit. The existing PyTorch full-copy signature is unchanged. The internal
+ACLNN Transfer signature changed, so the new extension and operator package
+must be installed together.
+
+For a comparison, use the same Offload-on model, input KV, maximum batch,
+parallel topology, and non-breakable `FULL_DECODE_ONLY` settings on both runs.
+Toggle only `enable_layer_prefetch`. The default is false. Check the startup
+message reporting the number of IndexShare edges before measuring. Group heads
+and edges without a routed expert down call continue to load on the main
+stream. Compare output token IDs and MTP accepted token counts before
+comparing Decode TPS and TPOT. In the device trace, look for the next layer's
+`SparseKvTransfer` on a side stream during the routed expert grouped matmul.
+
+On an A5 device, the standalone check for both full and partitioned transfers
+can be run from the repository root after loading the freshly installed ops:
+
+```bash
+JOINT_PLAN_NPU_TEST=1 python -m unittest tests.ut.ops.test_sparse_kv_joint_plan
+```

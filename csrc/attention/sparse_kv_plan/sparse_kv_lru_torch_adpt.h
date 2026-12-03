@@ -14,12 +14,13 @@ namespace {
 inline void RunSparseKvTransfer(const at::Tensor& missCount, const at::Tensor& missTokens, const at::Tensor& missSlots,
                                 const at::Tensor& tokenToReq, const at::Tensor& blockTable,
                                 const at::Tensor& hostCacheBases, const at::Tensor& activeRows,
+                                const at::Tensor& stablePrefixLens,
                                 const at::Tensor& residentK, const at::Tensor& residentV, int64_t topk,
                                 int64_t capacity, int64_t blockSize, int64_t hostNumBlocks, int64_t tokenSizeBytesK,
-                                int64_t tokenSizeBytesV) {
+                                int64_t tokenSizeBytesV, int64_t copyMode, int64_t aivBlocks) {
   EXEC_NPU_CMD(aclnnSparseKvTransfer, missCount, missTokens, missSlots, tokenToReq, blockTable, hostCacheBases,
-               activeRows, residentK, residentV, topk, capacity, blockSize, hostNumBlocks, tokenSizeBytesK,
-               tokenSizeBytesV);
+               activeRows, stablePrefixLens, residentK, residentV, topk, capacity, blockSize, hostNumBlocks,
+               tokenSizeBytesK, tokenSizeBytesV, copyMode, aivBlocks);
 }
 }  // namespace
 
@@ -49,8 +50,10 @@ inline void npu_sparse_kv_plan_transfer(const at::Tensor& reqIds, const at::Tens
   EXEC_NPU_CMD(aclnnSparseKvPlan, reqIds, topkIndices, stablePrefixLens, visibleSeqLens, tokenToReq, blockTable,
                activeRows, lastReqIds, slotToToken, lruSlots, currentSlots, missCount, missTokens, missSlots,
                compactWorkspace, topk, capacity, maxToken, blockSize, hostNumBlocks);
-  RunSparseKvTransfer(missCount, missTokens, missSlots, tokenToReq, blockTable, hostCacheBases, activeRows, residentK,
-                      residentV, topk, capacity, blockSize, hostNumBlocks, tokenSizeBytesK, tokenSizeBytesV);
+  // The full-copy tiling does not read the stable prefix input.
+  RunSparseKvTransfer(missCount, missTokens, missSlots, tokenToReq, blockTable, hostCacheBases, activeRows, activeRows,
+                      residentK, residentV, topk, capacity, blockSize, hostNumBlocks, tokenSizeBytesK, tokenSizeBytesV,
+                      0, 64);
 }
 
 inline void npu_sparse_kv_transfer(const at::Tensor& missCount, const at::Tensor& missTokens,
@@ -59,8 +62,20 @@ inline void npu_sparse_kv_transfer(const at::Tensor& missCount, const at::Tensor
                                    const at::Tensor& activeRows, const at::Tensor& residentK,
                                    const at::Tensor& residentV, int64_t topk, int64_t capacity, int64_t blockSize,
                                    int64_t hostNumBlocks, int64_t tokenSizeBytesK, int64_t tokenSizeBytesV) {
-  RunSparseKvTransfer(missCount, missTokens, missSlots, tokenToReq, blockTable, hostCacheBases, activeRows, residentK,
-                      residentV, topk, capacity, blockSize, hostNumBlocks, tokenSizeBytesK, tokenSizeBytesV);
+  RunSparseKvTransfer(missCount, missTokens, missSlots, tokenToReq, blockTable, hostCacheBases, activeRows, activeRows,
+                      residentK, residentV, topk, capacity, blockSize, hostNumBlocks, tokenSizeBytesK, tokenSizeBytesV,
+                      0, 64);
+}
+
+inline void npu_sparse_kv_transfer_subset(
+    const at::Tensor& missCount, const at::Tensor& missTokens, const at::Tensor& missSlots,
+    const at::Tensor& tokenToReq, const at::Tensor& blockTable, const at::Tensor& hostCacheBases,
+    const at::Tensor& activeRows, const at::Tensor& stablePrefixLens, const at::Tensor& residentK,
+    const at::Tensor& residentV, int64_t topk, int64_t capacity, int64_t blockSize, int64_t hostNumBlocks,
+    int64_t tokenSizeBytesK, int64_t tokenSizeBytesV, int64_t copyMode, int64_t aivBlocks) {
+  RunSparseKvTransfer(missCount, missTokens, missSlots, tokenToReq, blockTable, hostCacheBases, activeRows,
+                      stablePrefixLens, residentK, residentV, topk, capacity, blockSize, hostNumBlocks,
+                      tokenSizeBytesK, tokenSizeBytesV, copyMode, aivBlocks);
 }
 }  // namespace vllm_ascend
 

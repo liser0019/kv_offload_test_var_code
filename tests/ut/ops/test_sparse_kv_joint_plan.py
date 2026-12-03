@@ -250,6 +250,45 @@ class JointPlanTest(unittest.TestCase):
             with self.subTest(width=width):
                 self.exercise("npu", width)
 
+    @unittest.skipUnless(os.getenv("JOINT_PLAN_NPU_TEST") == "1", "requires built vLLM Ascend extension on A5")
+    def test_device_partitioned_transfer(self):
+        import torch_npu  # noqa: F401
+
+        from vllm_ascend.utils import bootstrap_custom_op_env
+
+        bootstrap_custom_op_env()
+        import vllm_ascend.vllm_ascend_C  # noqa: F401
+
+        def ints(values):
+            return torch.tensor(values, dtype=torch.int32, device="npu")
+
+        counts = ints([3, 3])
+        tokens = ints([[4, 1, 2], [3, 0, 2]])
+        slots = ints([[0, 1, 3], [2, 1, 0]])
+        requests, active = ints([0, 1]), ints([2])
+        pages, stable = ints([[2, 0, 1], [1, 2, 0]]), ints([[4, 2], [3, 3]])
+        host_k = torch.arange(6, dtype=torch.int32, device="npu").short().view(torch.bfloat16)
+        host_k = host_k[:, None].repeat(1, 16).contiguous()
+        host_v = (host_k.view(torch.int16) + 16).view(torch.bfloat16)
+        bases = torch.tensor([host_k.data_ptr(), host_v.data_ptr()], dtype=torch.int64, device="npu")
+        resident_k = torch.zeros((2, 4, 16), dtype=torch.bfloat16, device="npu")
+        resident_v = torch.zeros_like(resident_k)
+
+        def copy(mode):
+            torch.ops._C_ascend.npu_sparse_kv_transfer_subset(
+                counts, tokens, slots, requests, pages, bases, active, stable, resident_k, resident_v,
+                3, 4, 2, 3, 32, 32, mode, 4,
+            )
+
+        copy(1)
+        self.assertEqual(resident_k.view(torch.int16)[:, :, 0].tolist(), [[0, 5, 0, 0], [4, 2, 0, 0]])
+        # Recompute the MTP verification window before reading the tail.
+        host_k.view(torch.int16).add_(32)
+        host_v.view(torch.int16).add_(32)
+        copy(2)
+        self.assertEqual(resident_k.view(torch.int16)[:, :, 0].tolist(), [[34, 5, 0, 32], [4, 2, 37, 0]])
+        self.assertEqual(resident_v.view(torch.int16)[:, :, 0].tolist(), [[50, 21, 0, 48], [20, 18, 53, 0]])
+
 
 if __name__ == "__main__":
     unittest.main()

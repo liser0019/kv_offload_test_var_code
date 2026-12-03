@@ -18,6 +18,7 @@ TILING_DATA_FIELD_DEF(int64_t, hostNumBlocks);
 TILING_DATA_FIELD_DEF(int32_t, blockSize);
 TILING_DATA_FIELD_DEF(int32_t, tokenSizeBytesK);
 TILING_DATA_FIELD_DEF(int32_t, tokenSizeBytesV);
+TILING_DATA_FIELD_DEF(int32_t, queryWidth);
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(SparseKvTransfer, SparseKvTransferTilingData)

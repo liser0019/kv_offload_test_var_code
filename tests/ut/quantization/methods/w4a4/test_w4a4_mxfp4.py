@@ -132,6 +132,7 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
     def setUp(self, mock_ascend, mock_vllm):
         mock_vllm.return_value = create_mock_vllm_config()
         mock_ascend.return_value = create_mock_ascend_config()
+        mock_ascend.return_value.sparse_kv_offload_config.enable_layer_prefetch = False
         self.scheme = AscendW4A4MXFP4DynamicFusedMoEMethod()
 
     @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.get_current_vllm_config")

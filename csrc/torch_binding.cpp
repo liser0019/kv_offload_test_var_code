@@ -3019,6 +3019,15 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "int token_size_bytes_k, int token_size_bytes_v) -> ()");
     ops.impl("npu_sparse_kv_transfer", torch::kPrivateUse1,
              &vllm_ascend::npu_sparse_kv_transfer);
+    ops.def(
+        "npu_sparse_kv_transfer_subset("
+        "Tensor miss_count, Tensor miss_tokens, Tensor miss_slots, "
+        "Tensor token_to_req, Tensor block_table, Tensor host_cache_bases, "
+        "Tensor active_rows, Tensor stable_prefix_lens, Tensor(a!) resident_k, Tensor(b!) resident_v, "
+        "int topk, int capacity, int block_size, int host_num_blocks, "
+        "int token_size_bytes_k, int token_size_bytes_v, int copy_mode, int aiv_blocks) -> ()");
+    ops.impl("npu_sparse_kv_transfer_subset", torch::kPrivateUse1,
+             &vllm_ascend::npu_sparse_kv_transfer_subset);
 
     ops.def("sparse_kv_warmup_lru_resident_threads(int requested_threads) -> int");
     ops.impl("sparse_kv_warmup_lru_resident_threads", c10::DispatchKey::CompositeExplicitAutograd,

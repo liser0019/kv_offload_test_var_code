@@ -24,6 +24,11 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.utils import CpuGpuBuffer
 
 from vllm_ascend.ascend_config import SparseKVOffloadConfig, get_ascend_config
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.layer_prefetch import (
+    KVTransferMode,
+    SparseKVLayerPrefetch,
+    shared_layer_successors,
+)
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_joint_lru import (
     SparseKVJointLru,
     supports_joint_plan,
@@ -48,6 +53,7 @@ OFFLOAD_K_CACHE_CPU_INDEX = 2
 OFFLOAD_V_CACHE_CPU_INDEX = 3
 OFFLOAD_TOPK_BUFFER_K_INDEX = 4
 OFFLOAD_TOPK_BUFFER_V_INDEX = 5
+TAIL_TRANSFER_AIV_LIMIT = 16
 
 FSA_EXTERNAL_PLAN_READY_MARKER = 0x5A45
 FSA_PAIRED_SELECTION_COPY_MARKER = 0x5A56
@@ -641,6 +647,9 @@ class SparseKVOffloadManager:
             sparse_kv_offload_config,
             device_type=self.device_type,
         )
+        if sparse_kv_offload_config.enable_layer_prefetch and not self.uses_joint_plan:
+            raise ValueError("Cross-layer KV prefetch requires Atlas A5 and SparseKvJointPlan")
+        self._layer_prefetch: SparseKVLayerPrefetch | None = None
         self.max_num_topk_rows = min(
             self.max_num_tokens,
             self.max_num_reqs * decode_width,
@@ -934,7 +943,11 @@ class SparseKVOffloadManager:
             raise RuntimeError("Rebuild the A5 custom operators and vLLM Ascend extension for SparseKvJointPlan")
         backend = SparseKVJointLru if self.uses_joint_plan else SparseKVSimtLru
         geometry = (
-            {"width": self.decode_width, "max_requests": min(self.max_num_reqs, self.max_num_topk_rows)}
+            {
+                "width": self.decode_width,
+                "max_requests": min(self.max_num_reqs, self.max_num_topk_rows),
+                "enable_layer_prefetch": self.sparse_kv_offload_config.enable_layer_prefetch,
+            }
             if self.uses_joint_plan
             else {"max_rows": self.max_num_topk_rows}
         )
@@ -952,6 +965,22 @@ class SparseKVOffloadManager:
             current_slots=self.current_slots_npu,
             device=device,
         )
+        if self.sparse_kv_offload_config.enable_layer_prefetch:
+            if not hasattr(_sparse_kv_ops(), "npu_sparse_kv_transfer_subset"):
+                raise RuntimeError("Rebuild the A5 custom operators and vLLM Ascend extension for KV prefetch")
+            successors = shared_layer_successors(
+                self.offload_layer_names,
+                self.vllm_config.model_config.hf_text_config.indexer_types,
+                self.mtp_layer_id,
+            )
+            self._layer_prefetch = SparseKVLayerPrefetch(
+                successors,
+                self._transfer_layer_subset,
+                self._npu_runtime,
+                device,
+                self.sparse_kv_offload_config.layer_prefetch_aiv_blocks,
+            )
+            logger.info("Sparse KV cross-layer prefetch enabled for %d IndexShare edges.", len(successors))
         self._onload_topk_kv_impl = self._onload_topk_kv_simt
         logger.info_once("Sparse KV offload uses %s on Atlas A5.", backend.__name__)
 
@@ -1497,6 +1526,20 @@ class SparseKVOffloadManager:
             event.record(self._npu_runtime.current_stream())
         return result
 
+    def _transfer_layer_subset(
+        self, layer_id: int, block_table: torch.Tensor, mode: KVTransferMode, aiv_blocks: int
+    ) -> None:
+        stream = self._npu_runtime.current_stream() if mode == KVTransferMode.HISTORY else None
+        self.simt_lru.transfer_reused_plan_subset(
+            layer_id,
+            block_table,
+            self.topk_buffers_k[layer_id],
+            self.topk_buffers_v[layer_id],
+            mode,
+            aiv_blocks,
+            stream=stream,
+        )
+
     def _onload_topk_kv_simt(
         self,
         layer_name: str,
@@ -1522,7 +1565,14 @@ class SparseKVOffloadManager:
         # copying. MTP compacts TopK rows between draft steps; those rows must
         # be planned again even though the Indexer result itself is reused.
         reuse_previous_plan = skip_topk and layer_id != self.mtp_layer_id
-        if reuse_previous_plan:
+        prefetch = getattr(self, "_layer_prefetch", None)
+        if prefetch is not None and prefetch.consume(layer_id, reuse_previous_plan):
+            # exec_kv has already written the new verification window on this
+            # stream. The main stream has also joined the stable-history copy.
+            self._transfer_layer_subset(
+                layer_id, block_table, KVTransferMode.TAIL, min(TAIL_TRANSFER_AIV_LIMIT, prefetch.aiv_blocks)
+            )
+        elif reuse_previous_plan:
             self.simt_lru.transfer_reused_plan(
                 layer_id=layer_id,
                 token_to_req=token_to_req_npu,
@@ -1530,26 +1580,28 @@ class SparseKVOffloadManager:
                 resident_k=self.topk_buffers_k[layer_id],
                 resident_v=self.topk_buffers_v[layer_id],
             )
-            return
-        self.simt_lru.plan_and_transfer(
-            layer_id=layer_id,
-            req_ids=req_ids_npu,
-            topk_indices=topk_indices_npu,
-            **(
-                {
-                    "query_ends": query_ends,
-                    "capturing": capturing or getattr(self, "a5_graph_execution", False),
-                }
-                if self.uses_joint_plan
-                else {}
-            ),
-            stable_prefix_lens=stable_prefix_lens_npu,
-            visible_seq_lens=visible_seq_lens_npu,
-            token_to_req=token_to_req_npu,
-            block_table=block_table,
-            resident_k=self.topk_buffers_k[layer_id],
-            resident_v=self.topk_buffers_v[layer_id],
-        )
+        else:
+            self.simt_lru.plan_and_transfer(
+                layer_id=layer_id,
+                req_ids=req_ids_npu,
+                topk_indices=topk_indices_npu,
+                **(
+                    {
+                        "query_ends": query_ends,
+                        "capturing": capturing or getattr(self, "a5_graph_execution", False),
+                    }
+                    if self.uses_joint_plan
+                    else {}
+                ),
+                stable_prefix_lens=stable_prefix_lens_npu,
+                visible_seq_lens=visible_seq_lens_npu,
+                token_to_req=token_to_req_npu,
+                block_table=block_table,
+                resident_k=self.topk_buffers_k[layer_id],
+                resident_v=self.topk_buffers_v[layer_id],
+            )
+        if prefetch is not None:
+            prefetch.stage(layer_id, block_table)
 
     def _onload_topk_kv_cpu_backend(
         self,
@@ -2004,3 +2056,10 @@ def init_sparse_kv_offload_manager(
 def get_sparse_kv_offload_manager():
     assert _SPARSE_KV_OFFLOAD_MANAGER is not None, "KV offload manager is not initialized."
     return _SPARSE_KV_OFFLOAD_MANAGER
+
+
+def prefetch_sparse_kv_before_moe_down(layer: torch.nn.Module) -> None:
+    manager = _SPARSE_KV_OFFLOAD_MANAGER
+    if manager is not None and manager._layer_prefetch is not None:
+        layer_name = getattr(layer, "layer_name", None) or getattr(layer, "prefix", "")
+        manager._layer_prefetch.before_down(layer_name)

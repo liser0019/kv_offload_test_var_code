@@ -1397,6 +1397,8 @@ class SparseKVOffloadConfig:
     keep_device_kv_cache: bool = False
     topk: int = dataclasses.field(default=0, init=False)
     use_fused_overlap: bool = False
+    enable_layer_prefetch: bool = False
+    layer_prefetch_aiv_blocks: int = 32
 
     @model_validator(mode="after")
     def _validate_values(self):
@@ -1406,6 +1408,10 @@ class SparseKVOffloadConfig:
             raise ValueError("sparse_kv_offload_config.dram_size_per_dp_GB must be positive")
         if not 1 <= self.a5_shared_pool_port_base <= 65535:
             raise ValueError("sparse_kv_offload_config.a5_shared_pool_port_base must be in [1, 65535]")
+        if not 1 <= self.layer_prefetch_aiv_blocks <= 64:
+            raise ValueError("sparse_kv_offload_config.layer_prefetch_aiv_blocks must be in [1, 64]")
+        if self.enable_layer_prefetch and (not self.enabled or self.keep_device_kv_cache or self.use_fused_overlap):
+            raise ValueError("Cross-layer KV prefetch requires Decode-only sparse KV offload with standalone SFA")
         return self
 
     @classmethod
@@ -1449,6 +1455,8 @@ class SparseKVOffloadConfig:
             raise ValueError("Sparse KV offload doesn't support model_runner_v2 now.")
         if self.a5_host_pool_scope == "tp_shared":
             self._validate_a5_shared_pool(vllm_config)
+        if self.enable_layer_prefetch:
+            self._validate_layer_prefetch(vllm_config)
 
         self.topk = vllm_config.model_config.hf_text_config.index_topk
         if self.topk_buffer_size < self.topk:
@@ -1456,6 +1464,20 @@ class SparseKVOffloadConfig:
                 "sparse_kv_offload_config.topk_buffer_size must be >= topk, "
                 f"got topk_buffer_size={self.topk_buffer_size}, topk={self.topk}"
             )
+
+    @staticmethod
+    def _validate_layer_prefetch(vllm_config: VllmConfig) -> None:
+        from vllm import envs as vllm_envs
+        from vllm.config import CUDAGraphMode
+
+        model = vllm_config.model_config
+        if model.hf_text_config.model_type != "glm_moe_dsa" or not getattr(model.hf_text_config, "indexer_types", None):
+            raise ValueError("Cross-layer KV prefetch requires a GLM-MoE-DSA IndexShare model")
+        if not model.enforce_eager and (
+            vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
+            or vllm_envs.VLLM_USE_BREAKABLE_CUDAGRAPH
+        ):
+            raise ValueError("Cross-layer KV prefetch requires eager or non-breakable FULL_DECODE_ONLY execution")
 
     def _validate_a5_shared_pool(self, vllm_config: VllmConfig) -> None:
         from vllm import envs as vllm_envs

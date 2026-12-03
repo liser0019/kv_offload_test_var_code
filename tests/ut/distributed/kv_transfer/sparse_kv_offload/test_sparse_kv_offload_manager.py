@@ -392,6 +392,7 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
             topk_buffer_size=1,
             topk=1,
             use_fused_overlap=False,
+            enable_layer_prefetch=False,
             a5_host_pool_scope="tp_shared",
             a5_shared_pool_port_base=18500,
             dram_size_per_dp_GB=dram_size_per_dp_gb,

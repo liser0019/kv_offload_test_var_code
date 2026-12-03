@@ -32,6 +32,7 @@ class SparseKvTransfer : public OpDef {
         .UnknownShapeFormat({ge::FORMAT_ND})
         .AutoContiguous();
     AddInt32Input(*this, "activeRows");
+    AddInt32Input(*this, "stablePrefixLens");
     this->Input("residentK")
         .ParamType(REQUIRED)
         .DataType({ge::DT_BF16})
@@ -51,6 +52,8 @@ class SparseKvTransfer : public OpDef {
     this->Attr("hostNumBlocks").AttrType(REQUIRED).Int();
     this->Attr("tokenSizeBytesK").AttrType(REQUIRED).Int();
     this->Attr("tokenSizeBytesV").AttrType(REQUIRED).Int();
+    this->Attr("copyMode").AttrType(REQUIRED).Int();
+    this->Attr("aivBlocks").AttrType(REQUIRED).Int();
 
     OpAICoreConfig config;
     config.DynamicCompileStaticFlag(true)
