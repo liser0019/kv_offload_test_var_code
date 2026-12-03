@@ -1458,16 +1458,23 @@ class SparseKVOffloadConfig:
             )
 
     def _validate_a5_shared_pool(self, vllm_config: VllmConfig) -> None:
+        from vllm import envs as vllm_envs
+        from vllm.config import CUDAGraphMode
+
         transfer = vllm_config.kv_transfer_config
+        supported_connectors = ("SfaRemoteD2HConnector", "AscendDecodeBenchConnector")
         if (
             self.keep_device_kv_cache
             or transfer is None
             or not transfer.is_kv_consumer
-            or transfer.kv_connector != "SfaRemoteD2HConnector"
+            or transfer.kv_connector not in supported_connectors
         ):
-            raise ValueError("A5 TP-shared Host KV requires Decode-only SfaRemoteD2HConnector")
+            raise ValueError("A5 TP-shared Host KV requires a supported Decode-only connector")
         if not vllm_config.model_config.enforce_eager:
-            raise ValueError("A5 TP-shared Host KV requires --enforce-eager for cross-rank KV visibility")
+            if vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
+                raise ValueError("A5 TP-shared Host KV requires eager or FULL_DECODE_ONLY execution")
+            if vllm_envs.VLLM_USE_BREAKABLE_CUDAGRAPH:
+                raise ValueError("A5 TP-shared Host KV graph mode requires VLLM_USE_BREAKABLE_CUDAGRAPH=0")
         parallel = vllm_config.parallel_config
         if self.a5_shared_pool_port_base + parallel.data_parallel_size - 1 > 65535:
             raise ValueError("A5 TP-shared Host KV store port exceeds TCP port range")

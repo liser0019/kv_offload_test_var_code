@@ -68,6 +68,31 @@ class JointPlanTest(unittest.TestCase):
                 2,
             )
 
+    def test_capture_masks_mismatched_query_mapping_without_host_assert(self):
+        for compiling, capturing in ((False, True), (True, False)):
+            with (
+                self.subTest(compiling=compiling, capturing=capturing),
+                patch.object(torch.compiler, "is_compiling", return_value=compiling),
+                patch.object(torch, "_assert_async", side_effect=AssertionError("Host assertion during capture")),
+            ):
+                ordered, _, visible, _, _, _, valid = joint.prepare_joint_rows(
+                    torch.tensor([[0, 1], [0, 1]], dtype=torch.int32),
+                    torch.tensor([11, 12]),
+                    torch.tensor([0, 0]),
+                    torch.tensor([1, 2]),
+                    torch.tensor([2, 2]),
+                    torch.tensor([2, 2]),
+                    torch.tensor([[0], [1]]),
+                    1,
+                    2,
+                    32,
+                    2,
+                    capturing=capturing,
+                )
+                self.assertEqual(ordered.tolist(), [[0, 1], [-1, -1]])
+                self.assertEqual(visible.tolist(), [2, 0])
+                self.assertEqual(valid.tolist(), [True, False])
+
     def test_adapter_with_reference_ops(self):
         # Model the fixed-width descriptor ABI and row-addressed Transfer on CPU.
         # The references cover cold fill and complete reuse for this fixture only.

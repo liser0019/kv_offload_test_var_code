@@ -117,22 +117,53 @@ def _sparse_kv_ops():
     return _SPARSE_KV_OFFLOAD_OPS
 
 
+def uses_sparse_kv_joint_plan(
+    vllm_config: VllmConfig,
+    sparse_kv_offload_config: SparseKVOffloadConfig,
+    device_type: AscendDeviceType | None = None,
+) -> bool:
+    if device_type is None:
+        device_type = get_ascend_device_type()
+    if device_type != AscendDeviceType.A5 or getattr(sparse_kv_offload_config, "use_fused_overlap", False):
+        return False
+    decode_width = 1
+    if vllm_config.speculative_config is not None:
+        decode_width += vllm_config.speculative_config.num_speculative_tokens
+    max_model_len = getattr(vllm_config.model_config, "max_model_len", 0)
+    return supports_joint_plan(
+        decode_width,
+        getattr(sparse_kv_offload_config, "topk", 2048),
+        sparse_kv_offload_config.topk_buffer_size,
+        max_model_len,
+    )
+
+
+def get_kv_offload_topk_buffer_rows(
+    vllm_config: VllmConfig,
+    sparse_kv_offload_config: SparseKVOffloadConfig,
+    device_type: AscendDeviceType | None = None,
+) -> int:
+    decode_width = 1
+    if vllm_config.speculative_config is not None:
+        decode_width += vllm_config.speculative_config.num_speculative_tokens
+    max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+    max_num_seqs = vllm_config.scheduler_config.max_num_seqs
+    if uses_sparse_kv_joint_plan(vllm_config, sparse_kv_offload_config, device_type=device_type):
+        # Joint Plan packs all speculative query rows of one request into a
+        # single resident KV row indexed by request_index.
+        return min(max_num_batched_tokens, max_num_seqs)
+    return min(max_num_batched_tokens, max_num_seqs * decode_width)
+
+
 def allocate_kv_offload_topk_buffer_pair(
     vllm_config: VllmConfig,
     sparse_kv_offload_config: SparseKVOffloadConfig,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    decode_width = 1
-    if vllm_config.speculative_config is not None:
-        decode_width += vllm_config.speculative_config.num_speculative_tokens
-
     topk_buffer_size = sparse_kv_offload_config.topk_buffer_size
     num_kv_heads = 1  # sparse kv offload only support sfa(mla) now.
     k_dim = vllm_config.model_config.hf_text_config.kv_lora_rank
     v_dim = vllm_config.model_config.hf_text_config.qk_rope_head_dim
-    max_num_topk_rows = min(
-        vllm_config.scheduler_config.max_num_batched_tokens,
-        vllm_config.scheduler_config.max_num_seqs * decode_width,
-    )
+    max_num_topk_rows = get_kv_offload_topk_buffer_rows(vllm_config, sparse_kv_offload_config)
     topk_buffer_k_size_bytes = max_num_topk_rows * topk_buffer_size * num_kv_heads * k_dim * torch.bfloat16.itemsize
     topk_buffer_v_size_bytes = max_num_topk_rows * topk_buffer_size * num_kv_heads * v_dim * torch.bfloat16.itemsize
     # NOTE make sure to allocate k+v together and split them after allocate.
@@ -590,7 +621,13 @@ class SparseKVOffloadManager:
         if self.a5_tp_shared_host_pool and not self.uses_simt_lru:
             raise ValueError("a5_host_pool_scope=tp_shared requires Atlas A5")
         self.rank_local_host_pool = self.uses_simt_lru and not self.a5_tp_shared_host_pool
+        # The Plan kernels cannot perform Host scalar asserts during graph
+        # replay, including the compiler warmup that precedes capture.
+        self.a5_graph_execution = self.uses_simt_lru and not model_config.enforce_eager
         self._shared_pool_read_events: dict[str, torch_npu.npu.Event] = {}
+        self._shared_pool_device_fence = None
+        if self.a5_tp_shared_host_pool and self.tp_size > 1 and not model_config.enforce_eager:
+            self._shared_pool_device_fence = torch.zeros(1, dtype=torch.int32, device="npu")
 
         self.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
         self.max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
@@ -599,10 +636,10 @@ class SparseKVOffloadManager:
         if vllm_config.speculative_config is not None:
             decode_width += vllm_config.speculative_config.num_speculative_tokens
         self.decode_width = decode_width
-        self.uses_joint_plan = (
-            self.uses_simt_lru
-            and not self.use_fused_overlap
-            and supports_joint_plan(decode_width, self.topk, self.topk_buffer_size, self.max_model_len)
+        self.uses_joint_plan = uses_sparse_kv_joint_plan(
+            vllm_config,
+            sparse_kv_offload_config,
+            device_type=self.device_type,
         )
         self.max_num_topk_rows = min(
             self.max_num_tokens,
@@ -989,11 +1026,21 @@ class SparseKVOffloadManager:
             dtype=torch.int32,
             device=device,
         )
+        resident_kv_rows = (
+            min(self.max_num_reqs, self.max_num_topk_rows)
+            if self.uses_joint_plan
+            else self.max_num_topk_rows
+        )
+        if int(self.topk_buffers_k[0].shape[0]) < resident_kv_rows:
+            raise ValueError(
+                "Sparse KV offload resident buffer has fewer rows than required: "
+                f"actual={self.topk_buffers_k[0].shape[0]}, required={resident_kv_rows}"
+            )
         self.resident_block_table_npu = torch.arange(
-            self.max_num_topk_rows * pages_per_row,
+            resident_kv_rows * pages_per_row,
             dtype=torch.int32,
             device=device,
-        ).view(self.max_num_topk_rows, pages_per_row)
+        ).view(resident_kv_rows, pages_per_row)
         self.resident_query_lens_npu = torch.arange(1, self.max_num_topk_rows + 1, dtype=torch.int32, device=device)
         self.resident_seq_lens_npu = torch.full(
             (self.max_num_topk_rows,),
@@ -1237,6 +1284,27 @@ class SparseKVOffloadManager:
         capturing: bool = False,
     ) -> None:
         if self.a5_tp_shared_host_pool and self.tp_size > 1:
+            fence = getattr(self, "_shared_pool_device_fence", None)
+            if fence is not None:
+                # The SIMT Transfer and sparse_copy are enqueued on the model
+                # stream. Fence the preceding readers before TP0 overwrites the
+                # shared bytes, then publish TP0's completed D2H to all readers.
+                # Use the same ordering on capture, replay, and eager steps.
+                torch.distributed.all_reduce(fence, group=self.tp_group.device_group)
+                if self.tp_rank == 0:
+                    self._offload_new_kv_on_current_stream(
+                        layer_name,
+                        slot_mapping,
+                        k_cache_cpu,
+                        v_cache_cpu,
+                        k_cache_npu,
+                        v_cache_npu,
+                        k,
+                        v,
+                        has_prefill,
+                    )
+                torch.distributed.all_reduce(fence, group=self.tp_group.device_group)
+                return
             if capturing:
                 raise RuntimeError("A5 TP-shared Host KV writeback requires eager execution")
             # A later MTP step can overwrite the previous window on this same
@@ -1417,7 +1485,11 @@ class SparseKVOffloadManager:
             skip_topk,
             **({"query_ends": query_ends} if self.uses_joint_plan else {}),
         )
-        if self.a5_tp_shared_host_pool and self.tp_size > 1:
+        if (
+            self.a5_tp_shared_host_pool
+            and self.tp_size > 1
+            and getattr(self, "_shared_pool_device_fence", None) is None
+        ):
             event = self._shared_pool_read_events.get(layer_name)
             if event is None:
                 event = self._npu_runtime.Event()
@@ -1441,7 +1513,7 @@ class SparseKVOffloadManager:
         skip_topk: bool = False,
         query_ends: torch.Tensor | None = None,
     ) -> None:
-        del num_reqs, current_slots_npu, capturing
+        del num_reqs, current_slots_npu
         layer_id = self._get_offload_layer_id(layer_name)
         if not self.uses_joint_plan and layer_id in (0, self.mtp_layer_id):
             self.simt_lru.set_active_rows(num_tokens)
@@ -1463,7 +1535,14 @@ class SparseKVOffloadManager:
             layer_id=layer_id,
             req_ids=req_ids_npu,
             topk_indices=topk_indices_npu,
-            **({"query_ends": query_ends} if self.uses_joint_plan else {}),
+            **(
+                {
+                    "query_ends": query_ends,
+                    "capturing": capturing or getattr(self, "a5_graph_execution", False),
+                }
+                if self.uses_joint_plan
+                else {}
+            ),
             stable_prefix_lens=stable_prefix_lens_npu,
             visible_seq_lens=visible_seq_lens_npu,
             token_to_req=token_to_req_npu,

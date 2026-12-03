@@ -24,6 +24,8 @@ def prepare_joint_rows(
     block_size,
     max_token,
     host_blocks,
+    *,
+    capturing=False,
 ):
     """Return ordered rows, stable/visible lengths and maps back to the Indexer order."""
     n = indices.shape[0]
@@ -32,26 +34,34 @@ def prepare_joint_rows(
     ends = query_ends.to(device=indices.device, dtype=torch.long)
     starts = torch.cat((ends.new_zeros(1), ends[:-1]))
     lengths = ends - starts
-    torch._assert_async(
-        ((request_ids == 0) | ((lengths >= 0) & (lengths <= width) & (ends <= n))).all(),
-        "Scheduled query rows exceed the joint Plan group width",
-    )
+    well_formed = (starts >= 0) & (lengths >= 0) & (lengths <= width) & (ends <= n)
+    req_in_range = (token_to_req >= 0) & (token_to_req < request_ids.numel())
+    # The Ascend implementation of _assert_async reads the scalar on the
+    # Host. Dynamo expands Python bool branches while tracing, so check the
+    # compiler state as well as the runtime capture flag.
+    runtime_checks = not torch.compiler.is_compiling() and not capturing
+    if runtime_checks:
+        torch._assert_async(
+            ((request_ids == 0) | well_formed).all(), "Scheduled query rows exceed the joint Plan group width"
+        )
+        torch._assert_async(req_in_range.all(), "Invalid request index")
     lane = torch.arange(width, device=indices.device)
     source = starts[:, None] + lane
-    live = (source < ends[:, None]) & (request_ids[:, None] != 0)
+    live = (source < ends[:, None]) & (request_ids[:, None] != 0) & well_formed[:, None]
     source = source.clamp(0, n - 1).flatten()
-    torch._assert_async(((token_to_req >= 0) & (token_to_req < request_ids.numel())).all(), "Invalid request index")
     real_req = token_to_req.long().clamp(0, request_ids.numel() - 1)
-    packed_row = real_req * width + torch.arange(n, device=indices.device) - starts[real_req]
+    row = torch.arange(n, device=indices.device)
+    packed_row = real_req * width + row - starts[real_req]
     # Graph padding can map trailing inactive query rows back to request zero.
-    valid_row = (torch.arange(n, device=indices.device) < ends[real_req]) & (request_ids[real_req] != 0)
-    torch._assert_async(
-        (
-            ~live.flatten()
-            | (real_req[source] == torch.arange(request_ids.numel(), device=indices.device).repeat_interleave(width))
-        ).all(),
-        "Query rows disagree with request boundaries",
+    valid_row = (
+        req_in_range & well_formed[real_req] & (row >= starts[real_req]) & (row < ends[real_req])
+        & (request_ids[real_req] != 0)
     )
+    group = torch.arange(request_ids.numel(), device=indices.device).repeat_interleave(width)
+    rows_agree = req_in_range[source] & (real_req[source] == group)
+    if runtime_checks:
+        torch._assert_async((~live.flatten() | rows_agree).all(), "Query rows disagree with request boundaries")
+    live = live.flatten() & rows_agree
     packed_row = packed_row.clamp(0, source.numel() - 1)
     # Build the page lookup with two-dimensional indexing; expanding the full
     # request page table once per query can be much larger than TopK itself.
@@ -73,10 +83,10 @@ def prepare_joint_rows(
     rank = first.cumsum(1, dtype=torch.long) - 1
     unique = torch.full_like(ordered, max_token).scatter_(1, rank, ordered)
     ordered = unique.index_select(0, source)
-    ordered = torch.where(live.flatten()[:, None] & (ordered < max_token), ordered, -1).int()
+    ordered = torch.where(live[:, None] & (ordered < max_token), ordered, -1).int()
     # Padding must not shorten the minimum stable prefix of the real query rows.
-    stable = torch.where(live.flatten(), stable[source], max_token).int()
-    visible = torch.where(live.flatten(), visible[source], 0).int()
+    stable = torch.where(live, stable[source], max_token).int()
+    visible = torch.where(live, visible[source], 0).int()
     return ordered, stable, visible, permutation, rank, packed_row, valid_row
 
 
@@ -144,6 +154,7 @@ class SparseKVJointLru:
         block_table,
         resident_k,
         resident_v,
+        capturing=False,
     ):
         reqs = req_ids.numel()
         rows = reqs * self.width
@@ -159,6 +170,7 @@ class SparseKVJointLru:
             self.block_size,
             self.max_token,
             self.host_blocks,
+            capturing=capturing,
         )
         last, cache, lru, modes = (t[:rows] for t in self.state[layer_id])
         slots = torch.empty_like(ordered)
@@ -190,7 +202,12 @@ class SparseKVJointLru:
             self.max_token,
             self.block_size,
         )
-        torch._assert_async((workspace[:rows] >= 0).all(), "Sparse KV joint Plan rejected a request group")
+        if torch.compiler.is_compiling() or capturing:
+            rejected = (workspace[:rows].view(reqs, self.width) < 0).any(dim=1)
+            counts.view(reqs, self.width).masked_fill_(rejected[:, None], 0)
+            valid = valid & ~rejected[token_to_req.long().clamp(0, reqs - 1)]
+        else:
+            torch._assert_async((workspace[:rows] >= 0).all(), "Sparse KV joint Plan rejected a request group")
         self.current_slots[: perm.shape[0]].scatter_(
             1, perm, torch.where(valid[:, None], slots[packed].gather(1, rank), -1)
         )

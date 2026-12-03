@@ -9,8 +9,11 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload import (
 )
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
     SparseKVOffloadManager,
+    allocate_kv_offload_topk_buffer_pair,
+    get_kv_offload_topk_buffer_rows,
     get_sparse_kv_offload_cpu_pool_size_bytes,
     plan_sparse_kv_offload_memory,
+    uses_sparse_kv_joint_plan,
 )
 from vllm_ascend.utils import AscendDeviceType
 
@@ -110,6 +113,7 @@ class TestA5SharedHostPool(unittest.TestCase):
                 manager = self.make_manager(rank)
                 trace = MagicMock()
                 manager._shared_pool_read_events = {"layer": trace.read_event}
+                manager._shared_pool_device_fence = None
                 manager.tp_group = trace.tp
                 manager._offload_new_kv_on_current_stream = trace.write
                 manager._npu_runtime = trace.npu
@@ -124,6 +128,21 @@ class TestA5SharedHostPool(unittest.TestCase):
                     ]
                 self.assertEqual(trace.mock_calls, expected + [call.tp.barrier()])
 
+    def test_shared_decode_capture_fences_the_single_writer(self):
+        for rank in (0, 1):
+            with self.subTest(rank=rank):
+                manager = self.make_manager(rank)
+                trace = MagicMock()
+                manager._shared_pool_device_fence = trace.fence
+                manager.tp_group = trace.tp
+                manager._offload_new_kv_on_current_stream = trace.write
+                args = ("layer", None, None, None, None, None, None, None)
+                with patch.object(manager_module.torch.distributed, "all_reduce", trace.reduce):
+                    manager.offload_new_kv(*args, capturing=True)
+                fence = call.reduce(trace.fence, group=trace.tp.device_group)
+                write = [call.write(*args, False)] if rank == 0 else []
+                self.assertEqual(trace.mock_calls, [fence, *write, fence])
+
     def test_shared_pool_requires_matching_memfabric(self):
         fabric = SimpleNamespace(get_dva=lambda addr: addr)
         with (
@@ -136,6 +155,7 @@ class TestA5SharedHostPool(unittest.TestCase):
         manager = self.make_manager(1)
         manager.uses_joint_plan = False
         manager._shared_pool_read_events = {}
+        manager._shared_pool_device_fence = None
         trace = MagicMock()
         manager._npu_runtime = trace.npu
         manager._onload_topk_kv_impl = trace.refill
@@ -356,19 +376,24 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
             model_config=SimpleNamespace(
                 get_num_layers=MagicMock(return_value=1),
                 max_model_len=128,
+                enforce_eager=True,
             ),
-            parallel_config=SimpleNamespace(),
+            parallel_config=SimpleNamespace(data_parallel_rank=0),
             scheduler_config=SimpleNamespace(
                 max_num_seqs=1,
                 max_num_batched_tokens=1,
             ),
             speculative_config=None,
+            kv_transfer_config=SimpleNamespace(
+                kv_connector_extra_config={"memfabric_transfer_protocol": "device_urma"},
+            ),
         )
         offload_config = SimpleNamespace(
             topk_buffer_size=1,
             topk=1,
             use_fused_overlap=False,
-            a5_host_pool_scope="rank_local",
+            a5_host_pool_scope="tp_shared",
+            a5_shared_pool_port_base=18500,
             dram_size_per_dp_GB=dram_size_per_dp_gb,
         )
         return vllm_config, kv_cache_config, offload_config
@@ -382,6 +407,8 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
                     OffloadConfig=lambda: SimpleNamespace(),
                     Scene=SimpleNamespace(SHARED="shared"),
                     initialize=MagicMock(return_value=0),
+                    OFFLOAD_FLAG_ACL_SHARED_HOST=2,
+                    get_dva=lambda addr: addr,
                 )
                 tp_group = SimpleNamespace(barrier=MagicMock())
 
@@ -486,6 +513,93 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
 
         offload_backend.OffloadConfig.assert_not_called()
         offload_backend.initialize.assert_not_called()
+
+
+class TestJointPlanTopkBufferAllocation(unittest.TestCase):
+    @staticmethod
+    def _make_configs(
+        *,
+        num_spec_tokens=3,
+        max_num_seqs=14,
+        max_num_batched_tokens=512,
+        topk_buffer_size=8192,
+        topk=2048,
+        max_model_len=350000,
+        use_fused_overlap=False,
+    ):
+        vllm_config = SimpleNamespace(
+            speculative_config=(
+                None if num_spec_tokens == 0 else SimpleNamespace(num_speculative_tokens=num_spec_tokens)
+            ),
+            scheduler_config=SimpleNamespace(
+                max_num_seqs=max_num_seqs,
+                max_num_batched_tokens=max_num_batched_tokens,
+            ),
+            model_config=SimpleNamespace(
+                max_model_len=max_model_len,
+                hf_text_config=SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64),
+            ),
+        )
+        offload_config = SimpleNamespace(
+            topk_buffer_size=topk_buffer_size,
+            topk=topk,
+            use_fused_overlap=use_fused_overlap,
+        )
+        return vllm_config, offload_config
+
+    def test_joint_plan_allocates_one_resident_row_per_request(self):
+        for num_spec_tokens, capacity, max_num_seqs in ((3, 8192, 14), (7, 16384, 8), (1, 4096, 16)):
+            with self.subTest(num_spec_tokens=num_spec_tokens):
+                vllm_config, offload_config = self._make_configs(
+                    num_spec_tokens=num_spec_tokens,
+                    topk_buffer_size=capacity,
+                    max_num_seqs=max_num_seqs,
+                )
+                self.assertTrue(
+                    uses_sparse_kv_joint_plan(vllm_config, offload_config, device_type=AscendDeviceType.A5)
+                )
+                self.assertEqual(
+                    get_kv_offload_topk_buffer_rows(vllm_config, offload_config, device_type=AscendDeviceType.A5),
+                    max_num_seqs,
+                )
+
+    def test_non_joint_plan_keeps_per_token_row_count(self):
+        vllm_config, offload_config = self._make_configs(num_spec_tokens=3, topk_buffer_size=8192, max_num_seqs=14)
+        self.assertEqual(
+            get_kv_offload_topk_buffer_rows(vllm_config, offload_config, device_type=AscendDeviceType.A3),
+            56,
+        )
+
+        _, overlap_config = self._make_configs(
+            num_spec_tokens=3, topk_buffer_size=8192, max_num_seqs=14, use_fused_overlap=True
+        )
+        self.assertEqual(
+            get_kv_offload_topk_buffer_rows(vllm_config, overlap_config, device_type=AscendDeviceType.A5),
+            56,
+        )
+
+        _, mismatched_cap = self._make_configs(num_spec_tokens=3, topk_buffer_size=4096, max_num_seqs=14)
+        self.assertEqual(
+            get_kv_offload_topk_buffer_rows(vllm_config, mismatched_cap, device_type=AscendDeviceType.A5),
+            56,
+        )
+
+    def test_allocate_topk_buffer_pair_uses_request_rows_for_joint_plan(self):
+        vllm_config, offload_config = self._make_configs(num_spec_tokens=3, topk_buffer_size=8192, max_num_seqs=4)
+        real_empty = manager_module.torch.empty
+
+        def cpu_empty(size, *, dtype=None, device=None):
+            del device
+            return real_empty(size, dtype=dtype, device="cpu")
+
+        with (
+            patch.object(manager_module, "get_ascend_device_type", return_value=AscendDeviceType.A5),
+            patch.object(manager_module.torch, "empty", side_effect=cpu_empty),
+        ):
+            buf_k, buf_v = allocate_kv_offload_topk_buffer_pair(vllm_config, offload_config)
+
+        self.assertEqual(tuple(buf_k.shape), (4, 8192, 1, 512))
+        self.assertEqual(tuple(buf_v.shape), (4, 8192, 1, 64))
 
 
 if __name__ == "__main__":

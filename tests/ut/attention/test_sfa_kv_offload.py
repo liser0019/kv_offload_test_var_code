@@ -361,3 +361,42 @@ def test_fused_overlap_common_inputs_are_reused_only_within_one_forward():
         refreshed.seq_len_thresholds.reshape(-1),
         torch.tensor([5, 6], dtype=torch.int32),
     )
+
+
+def test_resident_views_slices_request_rows_separately_from_token_rows():
+    # Joint Plan with MTP3: 2 requests (kv_rows=2), 8 decode tokens (rows=8),
+    # 2 pages per request (topk_buffer_size=8, block_size=4).
+    manager = SimpleNamespace(
+        _get_offload_layer_id=lambda _: 0,
+        topk_buffers_k=[torch.zeros((2, 8, 1, 3), dtype=torch.bfloat16)],
+        topk_buffers_v=[torch.zeros((2, 8, 1, 1), dtype=torch.bfloat16)],
+        topk_buffer_size=8,
+        block_size=4,
+        current_slots_npu=torch.zeros((8, 4), dtype=torch.int32),
+        resident_block_table_npu=torch.arange(4, dtype=torch.int32).view(2, 2),
+        resident_query_lens_npu=torch.arange(1, 9, dtype=torch.int32),
+        resident_seq_lens_npu=torch.full((8,), 8, dtype=torch.int32),
+    )
+    (
+        resident_k,
+        resident_v,
+        resident_slots,
+        resident_block_table,
+        resident_query_lens,
+        resident_seq_lens,
+    ) = AscendSFAKVOffloadImpl._resident_views(manager, "layer.0", rows=8, kv_rows=2)
+
+    assert tuple(resident_k.shape) == (4, 4, 1, 3)
+    assert tuple(resident_v.shape) == (4, 4, 1, 1)
+    assert tuple(resident_slots.shape) == (8, 4)
+    assert tuple(resident_block_table.shape) == (2, 2)
+    assert tuple(resident_query_lens.shape) == (8,)
+    assert tuple(resident_seq_lens.shape) == (8,)
+
+    row_to_req = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1], dtype=torch.int64)
+    expanded_bt = resident_block_table.index_select(0, row_to_req)
+    assert tuple(expanded_bt.shape) == (8, 2)
+    torch.testing.assert_close(
+        expanded_bt,
+        torch.tensor([[0, 1]] * 4 + [[2, 3]] * 4, dtype=torch.int32),
+    )

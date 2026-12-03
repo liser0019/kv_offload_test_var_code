@@ -22,7 +22,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
-from vllm.config import KVTransferConfig
+from vllm.config import CUDAGraphMode, KVTransferConfig
 from vllm.config import VllmConfig as _VllmConfig
 
 from tests.ut.base import TestBase
@@ -722,14 +722,20 @@ class TestSparseKVOffloadConfig(TestBase):
             ),
             model_config=SimpleNamespace(enforce_eager=True),
             parallel_config=SimpleNamespace(data_parallel_size=1, tensor_parallel_size=2),
+            compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.PIECEWISE),
         )
         config = SparseKVOffloadConfig(a5_host_pool_scope="tp_shared")
         config._validate_a5_shared_pool(vllm_config)
 
         vllm_config.model_config.enforce_eager = False
-        with self.assertRaisesRegex(ValueError, "--enforce-eager"):
+        with self.assertRaisesRegex(ValueError, "FULL_DECODE_ONLY"):
             config._validate_a5_shared_pool(vllm_config)
-        vllm_config.model_config.enforce_eager = True
+        vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+        with patch("vllm.envs.VLLM_USE_BREAKABLE_CUDAGRAPH", True):
+            with self.assertRaisesRegex(ValueError, "VLLM_USE_BREAKABLE_CUDAGRAPH=0"):
+                config._validate_a5_shared_pool(vllm_config)
+        with patch("vllm.envs.VLLM_USE_BREAKABLE_CUDAGRAPH", False):
+            config._validate_a5_shared_pool(vllm_config)
         vllm_config.kv_transfer_config.kv_port = 18499
         with self.assertRaisesRegex(ValueError, "overlap"):
             config._validate_a5_shared_pool(vllm_config)

@@ -45,3 +45,47 @@ failures. Its reverse-order run measured shared/private P50 ratios of 1.25 to
 1.28 and output-throughput ratios of 0.77 to 0.81. These numbers evaluate the
 tools and current synchronization design for that reduced model. Do not use
 them as full-model production TPS.
+
+## Decode-only Offload comparison with synthetic KV
+
+Run one Decode instance at a time with the same devices and model. The
+synthetic connector allocates every prefix through the real scheduler, fills
+the KV pages, then releases the request to Decode. The same seeded prefix is
+written to HBM with Offload disabled. With Offload enabled, the main MLA KV is
+written to the TP-shared Host pool and the Indexer KV to each rank's HBM.
+Normal sparse Plan, Host-to-device KV transfer, attention, and MTP run during
+Decode.
+The launcher defaults to `FULL_DECODE_ONLY`. Check the service logs for
+`Capturing CUDA graphs (decode, FULL)` and `Replaying aclgraph` after requests
+start. Set `DECODE_EXECUTION=eager` to reproduce an eager run.
+
+```bash
+HTTP_PORT=18050 MAX_MODEL_LEN=4096 MAX_NUM_SEQS=4 \
+  bash tools/a5_tp_shared_kv/start-decode-bench.sh \
+  off /path/to/runbook 5,6 /path/to/reduced-model
+
+python tools/a5_tp_shared_kv/benchmark_decode.py --prompt-tokens 3072 \
+  --output-tokens 32768 --batches 1 4 --output off.json
+```
+
+Stop the first service, then repeat the same commands with `on` and
+`--output on.json`. For full-model runs, use the same eight cards in both
+modes and raise `MAX_MODEL_LEN`, `MAX_NUM_SEQS`, and `HOST_POOL_GB` as
+needed. Set `MAX_MODEL_LEN` to accommodate both the prompt and the generated
+tokens. The shared pool also needs enough space on the Host and in
+`/dev/shm`. Keep the MTP, model, input length, seeds, and HBM settings matched
+between runs. Run separate batch-1 context capacity and batch-sweep tests.
+For example, an exact 1,048,576-token total window with 32,768 output tokens uses
+`MAX_MODEL_LEN=1048576`, `--prompt-tokens 1015808`, and `--output-tokens 32768`.
+
+A full `GLM-5.2-w4a4c8-mxfp4` TP8 run completed `FULL_DECODE_ONLY` capture and
+request replay on NPU0-7. The 3,072-token, batch-1 synthetic request generated
+32 tokens at 23.266 Decode-window output tokens/s with zero preemption.
+
+The client counts emitted token IDs, including multi-token MTP responses, in
+the common window after startup tokens and before the first request finishes.
+It checks the requested prompt and output lengths, and records output
+fingerprints, preemptions, and MTP counts when the server exposes them. It
+reports Decode-window output TPS with synthetic KV. This
+excludes real Prefill and P/D transfer, and the synthetic Indexer inputs can
+change TopK hit rates and MTP acceptance compared with production traffic.

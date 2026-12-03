@@ -236,19 +236,20 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         return manager.k_caches_cpu[layer_id], manager.v_caches_cpu[layer_id]
 
     @staticmethod
-    def _resident_views(manager, layer_name: str, rows: int):
+    def _resident_views(manager, layer_name: str, rows: int, kv_rows: int | None = None):
         layer_id = manager._get_offload_layer_id(layer_name)
         buffer_k = manager.topk_buffers_k[layer_id]
         buffer_v = manager.topk_buffers_v[layer_id]
         pages_per_row = manager.topk_buffer_size // manager.block_size
-        resident_pages = rows * pages_per_row
-        resident_k = buffer_k[:rows].view(
+        resident_kv_rows = rows if kv_rows is None else kv_rows
+        resident_pages = resident_kv_rows * pages_per_row
+        resident_k = buffer_k[:resident_kv_rows].view(
             resident_pages,
             manager.block_size,
             buffer_k.shape[-2],
             buffer_k.shape[-1],
         )
-        resident_v = buffer_v[:rows].view(
+        resident_v = buffer_v[:resident_kv_rows].view(
             resident_pages,
             manager.block_size,
             buffer_v.shape[-2],
@@ -258,7 +259,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             resident_k,
             resident_v,
             manager.current_slots_npu[:rows],
-            manager.resident_block_table_npu[:rows],
+            manager.resident_block_table_npu[:resident_kv_rows],
             manager.resident_query_lens_npu[:rows],
             manager.resident_seq_lens_npu[:rows],
         )
@@ -1143,6 +1144,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         # resident buffer capacity is only a storage limit, not a sequence
         # length; using it here corrupts position and causal-mask semantics.
         self._update_resident_seq_lens(manager, decode_seq_lens, layer_name)
+        resident_kv_rows = num_decodes if manager.uses_joint_plan else num_decode_tokens
         (
             resident_k,
             resident_v,
@@ -1150,7 +1152,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             resident_block_table,
             resident_query_lens,
             resident_seq_lens,
-        ) = self._resident_views(manager, layer_name, num_decode_tokens)
+        ) = self._resident_views(manager, layer_name, num_decode_tokens, kv_rows=resident_kv_rows)
         request_ids = attn_metadata.req_ids_tensor[:num_decodes]
         decode_req_ids = request_ids if manager.uses_simt_lru else torch.index_select(request_ids, 0, row_to_req)
         manager.onload_topk_kv(
@@ -1169,7 +1171,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             query_ends=decode_cum_query_lens,
         )
         if manager.uses_joint_plan:
-            resident_block_table = manager.resident_block_table_npu.index_select(0, row_to_req)
+            resident_block_table = resident_block_table.index_select(0, row_to_req)
         decode_attn_output = DeviceOperator.execute_sparse_flash_attention_process(
             self,
             ql_nope[:num_decode_tokens],
