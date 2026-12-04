@@ -1326,6 +1326,25 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         self.assertFalse(config.is_sparse_li_c8_layer("model.layers.4.self_attn.indexer.k_cache"))
 
     @_clean_up
+    @patch("vllm_ascend.device.device_config.get_ascend_device_type")
+    @patch("vllm_ascend.utils.model_uses_sfa_sparse", return_value=True)
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_ordered_qli_defaults_to_a5_fp8(self, mock_fix, mock_sparse, mock_device_type):
+        cases = (
+            (AscendDeviceType.A5, True, {}, True),
+            (AscendDeviceType.A5, False, {}, False),
+            (AscendDeviceType.A3, True, {}, False),
+            (AscendDeviceType.A5, True, {"enable_ordered_quant_lightning_indexer": False}, False),
+        )
+        for device_type, enable_li_c8, overrides, expected in cases:
+            with self.subTest(device_type=device_type, enable_li_c8=enable_li_c8, overrides=overrides):
+                mock_device_type.return_value = device_type
+                vc = VllmConfig()
+                vc.additional_config = {"refresh": True, "enable_sparse_li_c8": enable_li_c8, **overrides}
+                config = init_ascend_config(vc)
+                self.assertIs(config.enable_ordered_quant_lightning_indexer, expected)
+
+    @_clean_up
     @patch("vllm_ascend.utils.model_uses_sfa_sparse", return_value=True)
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_sparse_sfa_user_input_is_derived_on_factory_path(self, mock_fix, mock_sparse):
