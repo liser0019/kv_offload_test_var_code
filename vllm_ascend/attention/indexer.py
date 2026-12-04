@@ -23,7 +23,7 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.ops.triton.rope import rope_forward_triton_siso
-from vllm_ascend.utils import enable_dsa_cp, vllm_version_is
+from vllm_ascend.utils import bootstrap_custom_op_env, enable_dsa_cp, vllm_version_is
 
 if vllm_version_is("0.28.0"):
     from vllm.model_executor.layers.attention.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
@@ -170,7 +170,11 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self.qk_rope_head_dim = qk_rope_head_dim
         vllm_indexer.topk_indices_buffer = None  # delete topk_indices_buffer
 
-        self.enable_sparse_li_c8 = get_ascend_config().is_sparse_li_c8_layer(self.k_cache.prefix)
+        ascend_config = get_ascend_config()
+        self.enable_sparse_li_c8 = ascend_config.is_sparse_li_c8_layer(self.k_cache.prefix)
+        self.enable_ordered_quant_lightning_indexer = (
+            ascend_config.enable_ordered_quant_lightning_indexer and self.enable_sparse_li_c8
+        )
         if self.enable_sparse_li_c8:
             if get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION):
                 self.c8_k_cache_dtype = torch.float8_e4m3fn
@@ -178,6 +182,15 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             else:
                 self.c8_k_cache_dtype = torch.int8
                 self.c8_k_scale_cache_dtype = torch.float16
+
+        if self.enable_ordered_quant_lightning_indexer:
+            try:
+                bootstrap_custom_op_env()
+                import vllm_ascend.vllm_ascend_C  # type: ignore[import-untyped]  # noqa: F401, PLC0415
+            except (ImportError, OSError) as exc:
+                raise RuntimeError("Failed to load the A5 Ordered QuantLightningIndexer extension.") from exc
+            if not hasattr(torch.ops._C_ascend, "npu_quant_lightning_indexer_ordered"):
+                raise RuntimeError("Rebuild the A5 custom operators and extension for Ordered QuantLightningIndexer.")
 
         model_type = get_current_vllm_config().model_config.hf_config.model_type
         self.is_rope_neox_style = model_type not in ["glm_moe_dsa"]
@@ -453,6 +466,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             indexer_metadata.actual_seq_lengths_key,
             self.enable_sparse_li_c8,
             self.use_torch_npu_lightning_indexer,
+            self.enable_ordered_quant_lightning_indexer,
         )
 
 

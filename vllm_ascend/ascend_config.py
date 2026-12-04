@@ -518,6 +518,7 @@ class AscendConfig:
     enable_sp_by_pass: bool = False
     enable_sparse_sfa_c8: bool = False
     enable_sparse_li_c8: bool = False
+    enable_ordered_quant_lightning_indexer: bool = False
     pd_tp_ratio: int = 1
     pd_head_ratio: int = 1
     num_head_replica: int = 1
@@ -764,6 +765,11 @@ class AscendConfig:
         use_sparse = model_uses_sfa_sparse(vc.model_config)
         self.enable_sparse_sfa_c8 = self.enable_sparse_sfa_c8 and use_sparse
         self.enable_sparse_li_c8 = self.enable_sparse_li_c8 and use_sparse
+        if self.enable_ordered_quant_lightning_indexer:
+            from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
+
+            if get_ascend_device_type() != AscendDeviceType.A5 or not self.enable_sparse_li_c8:
+                raise ValueError("Ordered QuantLightningIndexer requires Atlas A5 and enable_sparse_li_c8=true.")
         kv_transfer_config = vc.kv_transfer_config
         is_prefill_node = kv_transfer_config is not None and (
             getattr(kv_transfer_config, "kv_role", None) == "kv_producer"

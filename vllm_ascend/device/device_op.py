@@ -348,6 +348,7 @@ class BaseDeviceAdaptor:
         actual_seq_lengths_key: torch.Tensor,
         enable_sparse_li_c8: bool,
         use_torch_npu_lightning_indexer: bool,
+        enable_ordered_quant_lightning_indexer: bool = False,
     ) -> torch.Tensor:
         # DSV3.2 currently has graph compilation issues when using torch_npu.npu.lightning_indexer.
         # So two branches are maintained temporarily.
@@ -1318,9 +1319,13 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         actual_seq_lengths_key: torch.Tensor,
         enable_sparse_li_c8: bool,
         use_torch_npu_lightning_indexer: bool,
+        enable_ordered_quant_lightning_indexer: bool = False,
     ) -> torch.Tensor:
         indexer_cache_idx = indexer_k_cache_idx
         indexer_scale_cache_idx = indexer_scale_cache_idx
+
+        if enable_ordered_quant_lightning_indexer and (not enable_sparse_li_c8 or q_li_scale is None):
+            raise ValueError("Ordered QuantLightningIndexer requires quantized query and key with scales.")
 
         if enable_sparse_li_c8:
             # ``kv_cache`` is the indexer's own cache tuple (k + scale).
@@ -1330,6 +1335,18 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             if q_li_scale is not None:
                 q_li_scale = q_li_scale.view(q_li_shape_ori[:-1])
                 key_dequant_scale = kv_cache[indexer_scale_cache_idx].squeeze(2)
+
+                if enable_ordered_quant_lightning_indexer:
+                    return torch.ops._C_ascend.npu_quant_lightning_indexer_ordered(
+                        q_li.view(q_li_shape_ori),
+                        kv_cache[indexer_cache_idx],
+                        weights,
+                        q_li_scale,
+                        key_dequant_scale,
+                        actual_seq_lengths_query,
+                        actual_seq_lengths_key,
+                        attn_metadata.block_table,
+                    )
 
                 topk_indices = torch_npu.npu_quant_lightning_indexer(
                     query=q_li.view(q_li_shape_ori),

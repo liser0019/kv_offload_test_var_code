@@ -1152,6 +1152,28 @@ std::tuple<at::Tensor, at::Tensor> npu_vllm_quant_lightning_indexer_npu(
     return std::tuple<at::Tensor, at::Tensor>(sparse_indices_out, sparse_values_out);
 }
 
+at::Tensor npu_quant_lightning_indexer_ordered(
+    const at::Tensor &query, const at::Tensor &key, const at::Tensor &weights,
+    const at::Tensor &query_dequant_scale, const at::Tensor &key_dequant_scale,
+    const at::Tensor &actual_seq_lengths_query, const at::Tensor &actual_seq_lengths_key,
+    const at::Tensor &block_table)
+{
+    constexpr int64_t quant_mode = 0;
+    constexpr int64_t sparse_count = 2048;
+    constexpr int64_t sparse_mode = 3;
+    constexpr int64_t unbounded_window = INT64_MAX;
+    std::string query_layout = "TND";
+    std::string key_layout = "PA_BSND";
+    char *layout_query = query_layout.data();
+    char *layout_key = key_layout.data();
+    auto indices = at::empty({query.size(0), key.size(2), sparse_count}, query.options().dtype(at::kInt));
+    EXEC_NPU_CMD(aclnnQuantLightningIndexerOrdered, query, key, weights,
+                 query_dequant_scale, key_dequant_scale, actual_seq_lengths_query, actual_seq_lengths_key,
+                 block_table, quant_mode, quant_mode, layout_query, layout_key, sparse_count,
+                 sparse_mode, unbounded_window, unbounded_window, indices);
+    return indices;
+}
+
 std::tuple<at::Tensor, at::Tensor> npu_quant_lightning_indexer_v2_npu(
     const at::Tensor &query, const at::Tensor &key, const at::Tensor &weights,
     const at::Tensor &query_dequant_scale, const at::Tensor &key_dequant_scale,
@@ -3434,6 +3456,12 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         );
     ops.impl("npu_quant_lightning_indexer_v2", torch::kPrivateUse1,
              &vllm_ascend::npu_quant_lightning_indexer_v2_compat_npu);
+
+    ops.def("npu_quant_lightning_indexer_ordered(Tensor query, Tensor key, Tensor weights, "
+            "Tensor query_dequant_scale, Tensor key_dequant_scale, Tensor actual_seq_lengths_query, "
+            "Tensor actual_seq_lengths_key, Tensor block_table) -> Tensor");
+    ops.impl("npu_quant_lightning_indexer_ordered", torch::kPrivateUse1,
+             &vllm_ascend::npu_quant_lightning_indexer_ordered);
 
     ops.def(
         "npu_sparse_attn_sharedkv("

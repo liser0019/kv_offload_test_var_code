@@ -233,6 +233,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "store_kv_block_metadata"
         "k2q_csr"
         "sparse_attention_score"
+        "quant_lightning_indexer_ordered"
         "sparse_kv_joint_plan"
         "sparse_kv_plan"
         "sparse_kv_transfer"

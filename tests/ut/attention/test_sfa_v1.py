@@ -30,7 +30,7 @@ from vllm_ascend.attention.sfa_v1 import (
     custom_kv_rmsnorm_rope,
 )
 from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim
-from vllm_ascend.device.device_op import BaseDeviceAdaptor, DeviceOperator
+from vllm_ascend.device.device_op import A5DeviceAdaptor, BaseDeviceAdaptor, DeviceOperator
 from vllm_ascend.quantization.methods import (
     AscendW8A8DynamicLinearMethod,
     AscendW8A8LinearMethod,
@@ -377,6 +377,45 @@ class TestAscendSFACacheComposition(TestBase):
             call_kwargs["key_dequant_scale"].data_ptr(),
             indexer_scale_cache.data_ptr(),
         )
+
+
+    @patch("vllm_ascend.device.device_op.torch.ops._C_ascend.npu_quant_lightning_indexer_ordered", create=True)
+    @patch("vllm_ascend.device.device_op.torch_npu.npu_quant_lightning_indexer")
+    def test_a5_ordered_qli_dispatch(self, native, ordered):
+        query = torch.empty((4, 64, 128), dtype=torch.float8_e4m3fn)
+        key = torch.empty((2, 128, 1, 128), dtype=torch.float8_e4m3fn)
+        weights = torch.ones((4, 64), dtype=torch.bfloat16)
+        query_scale = torch.ones((4 * 64,), dtype=torch.float32)
+        key_scale = torch.ones((2, 128, 1, 1), dtype=torch.float32)
+        query_ends = torch.tensor([4], dtype=torch.int32)
+        key_lengths = torch.tensor([256], dtype=torch.int32)
+        pages = torch.tensor([[1, 0]], dtype=torch.int32)
+        args = (
+            query, query_scale, query.shape, weights, (key, key_scale), 0, 1,
+            SimpleNamespace(block_table=pages), query_ends, key_lengths, True, True,
+        )
+
+        result = A5DeviceAdaptor.indexer_select_post_process(*args)
+        self.assertIs(result, native.return_value)
+        ordered.assert_not_called()
+
+        result = A5DeviceAdaptor.indexer_select_post_process(*args, enable_ordered_quant_lightning_indexer=True)
+        self.assertIs(result, ordered.return_value)
+        native.assert_called_once()
+        arguments = ordered.call_args.args
+        self.assertIs(arguments[1], key)
+        self.assertIs(arguments[2], weights)
+        self.assertEqual(arguments[3].shape, (4, 64))
+        self.assertEqual(arguments[4].shape, (2, 128, 1))
+        self.assertEqual(arguments[4].data_ptr(), key_scale.data_ptr())
+        self.assertIs(arguments[5], query_ends)
+        self.assertIs(arguments[6], key_lengths)
+        self.assertIs(arguments[7], pages)
+
+        with self.assertRaisesRegex(ValueError, "requires quantized query and key"):
+            A5DeviceAdaptor.indexer_select_post_process(
+                query, None, *args[2:], enable_ordered_quant_lightning_indexer=True
+            )
 
 
 class TestAscendSFAKVQuantSparseAttention(TestBase):
