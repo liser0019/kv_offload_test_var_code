@@ -11,4 +11,4 @@ SOC_VERSION=ascend950dt_9582 COMPILE_CUSTOM_KERNELS=1 \
     python -m pip install -v -e . --no-build-isolation --no-deps
 ```
 
-Set `"enable_sparse_li_c8": true` in the existing `--additional-config` JSON. On Atlas A5, eligible FP8 Indexer layers use the ordered operator by default. Set `"enable_ordered_quant_lightning_indexer": false` to run the native quantized Indexer for comparison. For a KV replay benchmark, use a dump captured with the same FP8 Indexer K and scale caches. SparseKvJointPlan continues to validate and pack the selected indices through its existing adapter.
+Set `"enable_sparse_li_c8": true` in the existing `--additional-config` JSON. On Atlas A5, eligible FP8 Indexer layers use the ordered operator by default. Set `"enable_ordered_quant_lightning_indexer": false` to run the native quantized Indexer for comparison. For a KV replay benchmark, use a dump captured with the same FP8 Indexer K and scale caches. SparseKvPlan continues to validate and pack the selected indices through its existing adapter.

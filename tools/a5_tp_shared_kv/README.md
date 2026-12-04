@@ -92,7 +92,7 @@ change TopK hit rates and MTP acceptance compared with production traffic.
 
 ## A5 cross-layer KV prefetch
 
-With the GLM-5.2 Joint Plan path, a shared Indexer group's routed expert down
+With the GLM-5.2 SparseKvPlan path, a shared Indexer group's routed expert down
 projection can overlap the next layer's stable historical KV load. For the
 benchmark launcher, append `--layer-prefetch` to the existing
 `start-decode-bench.sh on` command. For a custom Decode service, set these fields
@@ -125,5 +125,5 @@ On an A5 device, the standalone check for both full and partitioned transfers
 can be run from the repository root after loading the freshly installed ops:
 
 ```bash
-JOINT_PLAN_NPU_TEST=1 python -m unittest tests.ut.ops.test_sparse_kv_joint_plan
+SPARSE_KV_PLAN_NPU_TEST=1 python -m unittest tests.ut.ops.test_sparse_kv_plan
 ```

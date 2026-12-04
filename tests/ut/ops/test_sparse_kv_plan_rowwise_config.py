@@ -8,10 +8,10 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-HEADER = ROOT / "csrc/attention/sparse_kv_plan/op_kernel/sparse_kv_plan_config.h"
+HEADER = ROOT / "csrc/attention/sparse_kv_plan_rowwise/op_kernel/sparse_kv_plan_rowwise_config.h"
 
 
-class SparseKvPlanConfigTest(unittest.TestCase):
+class SparseKvPlanRowwiseConfigTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.compiler = shutil.which("g++") or shutil.which("clang++")
@@ -20,8 +20,8 @@ class SparseKvPlanConfigTest(unittest.TestCase):
 
     def compile_probe(self, macro):
         source = macro + f'''#include "{HEADER}"
-extern "C" void sparse_kv_plan();
-using namespace sparse_kv_plan_config;
+extern "C" void sparse_kv_plan_rowwise();
+using namespace sparse_kv_plan_rowwise_config;
 static_assert(PLAN_THREADS == 1024U);
 static_assert(PLAN_WARP_COUNT == 32U);
 static_assert(PLAN_SCAN_BYTES == 288U);
@@ -41,7 +41,7 @@ int main() {{ return 0; }}
         self.compile_probe("")
 
     def test_cann_kernel_rename_does_not_rename_config_namespace(self):
-        self.compile_probe("#define sparse_kv_plan sparse_kv_plan_0_tilingkey\n")
+        self.compile_probe("#define sparse_kv_plan_rowwise sparse_kv_plan_rowwise_0_tilingkey\n")
 
 
 if __name__ == "__main__":

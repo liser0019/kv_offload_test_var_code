@@ -52,15 +52,15 @@
 #include "simt_api/device_atomic_functions.h"
 #include "simt_api/device_sync_functions.h"
 #include "simt_api/device_warp_functions.h"
-#include "sparse_kv_plan_config.h"
+#include "sparse_kv_plan_rowwise_config.h"
 
 namespace {
 
-using sparse_kv_plan_config::PLAN_ROW_UB_LIMIT_ELEMENTS;
-using sparse_kv_plan_config::PLAN_SCAN_STORAGE_ELEMENTS;
-using sparse_kv_plan_config::PLAN_THREADS;
-using sparse_kv_plan_config::PLAN_WARP_COUNT;
-using sparse_kv_plan_config::PLAN_WARP_SIZE;
+using sparse_kv_plan_rowwise_config::PLAN_ROW_UB_LIMIT_ELEMENTS;
+using sparse_kv_plan_rowwise_config::PLAN_SCAN_STORAGE_ELEMENTS;
+using sparse_kv_plan_rowwise_config::PLAN_THREADS;
+using sparse_kv_plan_rowwise_config::PLAN_WARP_COUNT;
+using sparse_kv_plan_rowwise_config::PLAN_WARP_SIZE;
 constexpr int32_t INVALID_TOKEN = -1;
 constexpr int32_t HASH_EMPTY = -1;
 constexpr int32_t HASH_POSITION_EMPTY = INT32_MAX;
@@ -87,7 +87,7 @@ constexpr int32_t COUNT_MASK = (1U << COUNT_SHIFT) - 1U;
 
 static_assert(PLAN_THREADS < (1U << COUNT_SHIFT), "packed scan would carry");
 
-struct SparseKvPlanTilingData {
+struct SparseKvPlanRowwiseTilingData {
   uint64_t hashCapacity;
   uint64_t workspaceRowElements;
   int64_t maxRows;
@@ -516,7 +516,7 @@ __simt_callee__ __aicore__ inline void ProcessRuntimeRow(
  * SIMT 调度层。是否使用 UB 对整个 block 一致，不会在 barrier 两侧发生线程分歧。
  * UB 路径复用当前 AIV 的单行 scratch；GM 路径按 row 切分用户的完整 workspace。
  */
-__simt_vf__ __aicore__ LAUNCH_BOUND(PLAN_THREADS) inline void SparseKvPlanRuntimeVf(
+__simt_vf__ __aicore__ LAUNCH_BOUND(PLAN_THREADS) inline void SparseKvPlanRowwiseRuntimeVf(
     __ubuf__ int32_t* scanWorkspace, __gm__ int64_t* reqIds, __gm__ int64_t* lastReqIds, __gm__ int32_t* topkIndices,
     __gm__ int32_t* stablePrefixLens, __gm__ int32_t* visibleSeqLens, __gm__ int32_t* tokenToReq,
     __gm__ int32_t* blockTable, __gm__ int32_t* slotToToken, __gm__ int32_t* lruSlots, __gm__ int32_t* currentSlots,
@@ -545,7 +545,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(PLAN_THREADS) inline void SparseKvPlanRuntim
 
 }  // namespace
 
-extern "C" __global__ __aicore__ void sparse_kv_plan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_ADDR stablePrefixLens,
+extern "C" __global__ __aicore__ void sparse_kv_plan_rowwise(GM_ADDR reqIds, GM_ADDR topkIndices, GM_ADDR stablePrefixLens,
                                                      GM_ADDR visibleSeqLens, GM_ADDR tokenToReq, GM_ADDR blockTable,
                                                      GM_ADDR activeRows, GM_ADDR lastReqIds, GM_ADDR slotToToken,
                                                      GM_ADDR lruSlots, GM_ADDR currentSlots, GM_ADDR missCount,
@@ -554,8 +554,8 @@ extern "C" __global__ __aicore__ void sparse_kv_plan(GM_ADDR reqIds, GM_ADDR top
   (void)workspace;
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
   AscendC::InitSocState();
-  REGISTER_TILING_DEFAULT(SparseKvPlanTilingData);
-  GET_TILING_DATA_WITH_STRUCT(SparseKvPlanTilingData, tilingData, tiling);
+  REGISTER_TILING_DEFAULT(SparseKvPlanRowwiseTilingData);
+  GET_TILING_DATA_WITH_STRUCT(SparseKvPlanRowwiseTilingData, tilingData, tiling);
   const int32_t requestedRows = *reinterpret_cast<__gm__ int32_t*>(activeRows);
   const int64_t numRows = requestedRows > 0 && requestedRows < tilingData.maxRows
                               ? requestedRows
@@ -569,7 +569,7 @@ extern "C" __global__ __aicore__ void sparse_kv_plan(GM_ADDR reqIds, GM_ADDR top
   AscendC::TBuf<AscendC::TPosition::VECCALC> localWorkspace;
   pipe.InitBuffer(localWorkspace, tilingData.localMemoryBytes);
   __ubuf__ int32_t* scanWorkspace = reinterpret_cast<__ubuf__ int32_t*>(localWorkspace.Get<int32_t>().GetPhyAddr());
-  asc_vf_call<SparseKvPlanRuntimeVf>(
+  asc_vf_call<SparseKvPlanRowwiseRuntimeVf>(
       dim3(PLAN_THREADS), scanWorkspace, reinterpret_cast<__gm__ int64_t*>(reqIds),
       reinterpret_cast<__gm__ int64_t*>(lastReqIds), reinterpret_cast<__gm__ int32_t*>(topkIndices),
       reinterpret_cast<__gm__ int32_t*>(stablePrefixLens), reinterpret_cast<__gm__ int32_t*>(visibleSeqLens),

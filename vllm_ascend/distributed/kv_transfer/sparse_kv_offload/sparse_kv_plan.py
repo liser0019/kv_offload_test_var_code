@@ -4,10 +4,10 @@
 import torch
 
 
-def supports_joint_plan(width, topk, capacity, max_token):
+def supports_sparse_kv_plan(width, topk, capacity, max_token):
     if topk != 2048 or not 0 < max_token <= (1 << 20) or not 1 <= width <= 8:
         return False
-    # Match the capacity contract in sparse_kv_joint_plan_config::MakeJointTiling.
+    # Match the capacity contract in sparse_kv_plan_config::MakeJointTiling.
     required_capacity = 4096 if width <= 2 else (8192 if width <= 4 else 16384)
     return capacity == required_capacity
 
@@ -30,7 +30,7 @@ def prepare_joint_rows(
     """Return ordered rows, stable/visible lengths and maps back to the Indexer order."""
     n = indices.shape[0]
     if n == 0 or query_ends is None or query_ends.shape != request_ids.shape:
-        raise ValueError("Joint Plan requires query rows and one cumulative end per request")
+        raise ValueError("SparseKvPlan requires query rows and one cumulative end per request")
     ends = query_ends.to(device=indices.device, dtype=torch.long)
     starts = torch.cat((ends.new_zeros(1), ends[:-1]))
     lengths = ends - starts
@@ -42,7 +42,7 @@ def prepare_joint_rows(
     runtime_checks = not torch.compiler.is_compiling() and not capturing
     if runtime_checks:
         torch._assert_async(
-            ((request_ids == 0) | well_formed).all(), "Scheduled query rows exceed the joint Plan group width"
+            ((request_ids == 0) | well_formed).all(), "Scheduled query rows exceed the SparseKvPlan group width"
         )
         torch._assert_async(req_in_range.all(), "Invalid request index")
     lane = torch.arange(width, device=indices.device)
@@ -90,7 +90,7 @@ def prepare_joint_rows(
     return ordered, stable, visible, permutation, rank, packed_row, valid_row
 
 
-class SparseKVJointLru:
+class SparseKVPlanLru:
     def __init__(
         self,
         *,
@@ -183,7 +183,7 @@ class SparseKVJointLru:
         workspace[:rows].fill_(torch.iinfo(torch.int32).max)
         owners = torch.empty_like(modes)
         pages = ordered.new_empty((rows, self.capacity // self.block_size))
-        torch.ops._C_ascend.npu_sparse_kv_joint_plan(
+        torch.ops._C_ascend.npu_sparse_kv_plan(
             req_ids,
             ordered,
             stable,
@@ -210,7 +210,7 @@ class SparseKVJointLru:
             counts.view(reqs, self.width).masked_fill_(rejected[:, None], 0)
             valid = valid & ~rejected[token_to_req.long().clamp(0, reqs - 1)]
         else:
-            torch._assert_async((workspace[:rows] >= 0).all(), "Sparse KV joint Plan rejected a request group")
+            torch._assert_async((workspace[:rows] >= 0).all(), "SparseKvPlan rejected a request group")
         self.current_slots[: perm.shape[0]].scatter_(
             1, perm, torch.where(valid[:, None], slots[packed].gather(1, rank), -1)
         )
@@ -237,7 +237,7 @@ class SparseKVJointLru:
 
     def transfer_reused_plan(self, *, layer_id, block_table, resident_k, resident_v, token_to_req):
         if self.descriptors is None:
-            raise RuntimeError("Sparse KV Transfer requires a preceding joint Plan")
+            raise RuntimeError("Sparse KV Transfer requires a preceding SparseKvPlan call")
         counts, tokens, slots, requests, active = self.descriptors
         torch.ops._C_ascend.npu_sparse_kv_transfer(
             counts,

@@ -29,9 +29,9 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.layer_prefetch import
     SparseKVLayerPrefetch,
     shared_layer_successors,
 )
-from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_joint_lru import (
-    SparseKVJointLru,
-    supports_joint_plan,
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_plan import (
+    SparseKVPlanLru,
+    supports_sparse_kv_plan,
 )
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_simt_lru import SparseKVSimtLru
 from vllm_ascend.utils import AscendDeviceType, bootstrap_custom_op_env, enable_custom_op, get_ascend_device_type
@@ -123,7 +123,7 @@ def _sparse_kv_ops():
     return _SPARSE_KV_OFFLOAD_OPS
 
 
-def uses_sparse_kv_joint_plan(
+def uses_sparse_kv_plan(
     vllm_config: VllmConfig,
     sparse_kv_offload_config: SparseKVOffloadConfig,
     device_type: AscendDeviceType | None = None,
@@ -136,7 +136,7 @@ def uses_sparse_kv_joint_plan(
     if vllm_config.speculative_config is not None:
         decode_width += vllm_config.speculative_config.num_speculative_tokens
     max_model_len = getattr(vllm_config.model_config, "max_model_len", 0)
-    return supports_joint_plan(
+    return supports_sparse_kv_plan(
         decode_width,
         getattr(sparse_kv_offload_config, "topk", 2048),
         sparse_kv_offload_config.topk_buffer_size,
@@ -154,8 +154,8 @@ def get_kv_offload_topk_buffer_rows(
         decode_width += vllm_config.speculative_config.num_speculative_tokens
     max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
     max_num_seqs = vllm_config.scheduler_config.max_num_seqs
-    if uses_sparse_kv_joint_plan(vllm_config, sparse_kv_offload_config, device_type=device_type):
-        # Joint Plan packs all speculative query rows of one request into a
+    if uses_sparse_kv_plan(vllm_config, sparse_kv_offload_config, device_type=device_type):
+        # SparseKvPlan packs all speculative query rows of one request into a
         # single resident KV row indexed by request_index.
         return min(max_num_batched_tokens, max_num_seqs)
     return min(max_num_batched_tokens, max_num_seqs * decode_width)
@@ -642,13 +642,13 @@ class SparseKVOffloadManager:
         if vllm_config.speculative_config is not None:
             decode_width += vllm_config.speculative_config.num_speculative_tokens
         self.decode_width = decode_width
-        self.uses_joint_plan = uses_sparse_kv_joint_plan(
+        self.uses_sparse_kv_plan = uses_sparse_kv_plan(
             vllm_config,
             sparse_kv_offload_config,
             device_type=self.device_type,
         )
-        if sparse_kv_offload_config.enable_layer_prefetch and not self.uses_joint_plan:
-            raise ValueError("Cross-layer KV prefetch requires Atlas A5 and SparseKvJointPlan")
+        if sparse_kv_offload_config.enable_layer_prefetch and not self.uses_sparse_kv_plan:
+            raise ValueError("Cross-layer KV prefetch requires Atlas A5 and SparseKvPlan")
         self._layer_prefetch: SparseKVLayerPrefetch | None = None
         self.max_num_topk_rows = min(
             self.max_num_tokens,
@@ -939,16 +939,16 @@ class SparseKVOffloadManager:
                     f"layer={layer_id}, expected={host_num_blocks}, "
                     f"k_blocks={k_cache.shape[0]}, v_blocks={v_cache.shape[0]}"
                 )
-        if self.uses_joint_plan and not hasattr(_sparse_kv_ops(), "npu_sparse_kv_joint_plan"):
-            raise RuntimeError("Rebuild the A5 custom operators and vLLM Ascend extension for SparseKvJointPlan")
-        backend = SparseKVJointLru if self.uses_joint_plan else SparseKVSimtLru
+        if self.uses_sparse_kv_plan and not hasattr(_sparse_kv_ops(), "npu_sparse_kv_plan"):
+            raise RuntimeError("Rebuild the A5 custom operators and vLLM Ascend extension for SparseKvPlan")
+        backend = SparseKVPlanLru if self.uses_sparse_kv_plan else SparseKVSimtLru
         geometry = (
             {
                 "width": self.decode_width,
                 "max_requests": min(self.max_num_reqs, self.max_num_topk_rows),
                 "enable_layer_prefetch": self.sparse_kv_offload_config.enable_layer_prefetch,
             }
-            if self.uses_joint_plan
+            if self.uses_sparse_kv_plan
             else {"max_rows": self.max_num_topk_rows}
         )
         self.simt_lru = backend(
@@ -1057,7 +1057,7 @@ class SparseKVOffloadManager:
         )
         resident_kv_rows = (
             min(self.max_num_reqs, self.max_num_topk_rows)
-            if self.uses_joint_plan
+            if self.uses_sparse_kv_plan
             else self.max_num_topk_rows
         )
         if int(self.topk_buffers_k[0].shape[0]) < resident_kv_rows:
@@ -1512,7 +1512,7 @@ class SparseKVOffloadManager:
             token_to_req_npu,
             capturing,
             skip_topk,
-            **({"query_ends": query_ends} if self.uses_joint_plan else {}),
+            **({"query_ends": query_ends} if self.uses_sparse_kv_plan else {}),
         )
         if (
             self.a5_tp_shared_host_pool
@@ -1558,7 +1558,7 @@ class SparseKVOffloadManager:
     ) -> None:
         del num_reqs, current_slots_npu
         layer_id = self._get_offload_layer_id(layer_name)
-        if not self.uses_joint_plan and layer_id in (0, self.mtp_layer_id):
+        if not self.uses_sparse_kv_plan and layer_id in (0, self.mtp_layer_id):
             self.simt_lru.set_active_rows(num_tokens)
         # Backbone skip layers keep the same row mapping and mirror the Plan
         # owner's resident slots, so only their layer-specific payload needs
@@ -1590,7 +1590,7 @@ class SparseKVOffloadManager:
                         "query_ends": query_ends,
                         "capturing": capturing or getattr(self, "a5_graph_execution", False),
                     }
-                    if self.uses_joint_plan
+                    if self.uses_sparse_kv_plan
                     else {}
                 ),
                 stable_prefix_lens=stable_prefix_lens_npu,

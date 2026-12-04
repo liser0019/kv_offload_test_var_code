@@ -3014,11 +3014,11 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.impl("swap_blocks_batch", torch::kCPU, &vllm_ascend::swap_blocks_batch);
 
 #ifdef VLLM_ASCEND_ENABLE_SPARSE_KV_OFFLOAD
-    ops.def("npu_sparse_kv_joint_plan(Tensor requests, Tensor indices, Tensor stable, Tensor visible, "
+    ops.def("npu_sparse_kv_plan(Tensor requests, Tensor indices, Tensor stable, Tensor visible, "
             "Tensor token_to_req, Tensor active_rows, Tensor(a!) last_ids, Tensor(b!) cache, Tensor(c!) lru, "
             "Tensor(d!) slots, Tensor(e!) counts, Tensor(f!) tokens, Tensor(g!) destinations, Tensor(h!) workspace, "
             "Tensor(i!) modes, Tensor(j!) owners, Tensor(k!) pages, int capacity, int max_token, int block_size) -> ()");
-    ops.impl("npu_sparse_kv_joint_plan", torch::kPrivateUse1, &vllm_ascend::npu_sparse_kv_joint_plan);
+    ops.impl("npu_sparse_kv_plan", torch::kPrivateUse1, &vllm_ascend::npu_sparse_kv_plan);
     ops.def(
         "npu_sparse_kv_plan_transfer("
         "Tensor req_ids, Tensor topk_indices, Tensor stable_prefix_lens, "

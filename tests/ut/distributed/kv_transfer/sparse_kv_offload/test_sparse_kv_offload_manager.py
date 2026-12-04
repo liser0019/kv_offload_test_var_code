@@ -13,7 +13,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     get_kv_offload_topk_buffer_rows,
     get_sparse_kv_offload_cpu_pool_size_bytes,
     plan_sparse_kv_offload_memory,
-    uses_sparse_kv_joint_plan,
+    uses_sparse_kv_plan,
 )
 from vllm_ascend.utils import AscendDeviceType
 
@@ -153,7 +153,7 @@ class TestA5SharedHostPool(unittest.TestCase):
 
     def test_shared_refill_records_the_last_host_read(self):
         manager = self.make_manager(1)
-        manager.uses_joint_plan = False
+        manager.uses_sparse_kv_plan = False
         manager._shared_pool_read_events = {}
         manager._shared_pool_device_fence = None
         trace = MagicMock()
@@ -557,7 +557,7 @@ class TestJointPlanTopkBufferAllocation(unittest.TestCase):
                     max_num_seqs=max_num_seqs,
                 )
                 self.assertTrue(
-                    uses_sparse_kv_joint_plan(vllm_config, offload_config, device_type=AscendDeviceType.A5)
+                    uses_sparse_kv_plan(vllm_config, offload_config, device_type=AscendDeviceType.A5)
                 )
                 self.assertEqual(
                     get_kv_offload_topk_buffer_rows(vllm_config, offload_config, device_type=AscendDeviceType.A5),

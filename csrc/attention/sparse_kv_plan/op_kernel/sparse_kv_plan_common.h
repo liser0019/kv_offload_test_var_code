@@ -2,8 +2,8 @@
  * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
-#ifndef SPARSE_KV_JOINT_PLAN_COMMON_H
-#define SPARSE_KV_JOINT_PLAN_COMMON_H
+#ifndef SPARSE_KV_PLAN_COMMON_H
+#define SPARSE_KV_PLAN_COMMON_H
 #include <climits>
 #include <cstdint>
 
@@ -13,19 +13,19 @@
 #include "simt_api/device_sync_functions.h"
 #include "simt_api/device_warp_functions.h"
 #include "simt_api/device_functions.h"
-#include "sparse_kv_joint_plan_tiling.h"
+#include "sparse_kv_plan_tiling.h"
 
 namespace sparse_plan {
 // Request buffers and unified-buffer layout.
-using sparse_kv_joint_plan_config::kPlanThreads;
-using sparse_kv_joint_plan_config::kBaselineBitmapTokens;
-using sparse_kv_joint_plan_config::kGroupControlWords;
-using sparse_kv_joint_plan_config::kLongContextLimit;
-using sparse_kv_joint_plan_config::kResidentBitmapLimit;
-using sparse_kv_joint_plan_config::kScanBankWords;
-using sparse_kv_joint_plan_config::kScanStorageWords;
-using sparse_kv_joint_plan_config::kTokensPerBitmapWord;
-using sparse_kv_joint_plan_config::kWarpSize;
+using sparse_kv_plan_config::kPlanThreads;
+using sparse_kv_plan_config::kBaselineBitmapTokens;
+using sparse_kv_plan_config::kGroupControlWords;
+using sparse_kv_plan_config::kLongContextLimit;
+using sparse_kv_plan_config::kResidentBitmapLimit;
+using sparse_kv_plan_config::kScanBankWords;
+using sparse_kv_plan_config::kScanStorageWords;
+using sparse_kv_plan_config::kTokensPerBitmapWord;
+using sparse_kv_plan_config::kWarpSize;
 constexpr uint32_t kWarpsPerBlock = kPlanThreads / kWarpSize;
 static_assert(kWarpsPerBlock <= kWarpSize && (kWarpsPerBlock & (kWarpsPerBlock - 1U)) == 0U);
 static_assert(kWarpsPerBlock <= kScanBankWords);
@@ -139,8 +139,8 @@ constexpr uint32_t kMissOwnerFlag = 0x40000000U;
 constexpr int32_t kNeedsReclaim = -2;
 constexpr uint32_t kDefaultBitmapWords = kBaselineBitmapTokens / kTokensPerBitmapWord;
 constexpr uint32_t kResidentDirectoryBins = 1024U;
-static_assert(2U * kDefaultBitmapWords + 4096U / 2U <= sparse_kv_joint_plan_config::kTwoWayMergeWorkspaceWords);
-static_assert(2U * kDefaultBitmapWords + 8192U / 2U <= sparse_kv_joint_plan_config::kFourWayMergeWorkspaceWords);
+static_assert(2U * kDefaultBitmapWords + 4096U / 2U <= sparse_kv_plan_config::kTwoWayMergeWorkspaceWords);
+static_assert(2U * kDefaultBitmapWords + 8192U / 2U <= sparse_kv_plan_config::kFourWayMergeWorkspaceWords);
 static_assert(kResidentDirectoryBins + 1U <= 2U * kDefaultBitmapWords);
 // For the largest cache, the partition ends where the two reclaim buffers begin.
 // The reclaim buffers are disjoint from the slot lookup that remains live.
@@ -177,7 +177,7 @@ struct RangeLayout {
     static constexpr uint32_t kMissBits = kHitPrefix + kWordCount;
     static constexpr uint32_t kMissPrefix = kMissBits + kWordCount;
     static constexpr uint32_t kLruOutput = kMissPrefix + kWordCount;
-    static constexpr uint32_t kWorkEnd = kMergeOffset + (Rows <= 2U ? sparse_kv_joint_plan_config::kTwoWayMergeWorkspaceWords : sparse_kv_joint_plan_config::kFourWayMergeWorkspaceWords);
+    static constexpr uint32_t kWorkEnd = kMergeOffset + (Rows <= 2U ? sparse_kv_plan_config::kTwoWayMergeWorkspaceWords : sparse_kv_plan_config::kFourWayMergeWorkspaceWords);
     static_assert(kWordCount <= kPlanThreads);
     static_assert(kLruOutput + kSlots <= kWorkEnd);
     static_assert(2U * kSummaryWords + kHeaderWords <= kSlots / 2U);
@@ -691,4 +691,4 @@ __aicore__ inline void ReadWords(AscendC::TPipe &pipe, AscendC::LocalTensor<int3
 
 } // namespace sparse_plan::dual_aiv
 
-#endif // SPARSE_KV_JOINT_PLAN_COMMON_H
+#endif // SPARSE_KV_PLAN_COMMON_H

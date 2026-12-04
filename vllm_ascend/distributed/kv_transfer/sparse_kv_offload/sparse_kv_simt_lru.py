@@ -10,7 +10,7 @@ _MIN_HASH_CAPACITY = 32
 
 
 def sparse_kv_plan_hash_capacity(topk: int) -> int:
-    """Return the power-of-two hash capacity used by SparseKvPlan."""
+    """Return the power-of-two hash capacity used by the row-wise planner."""
     target = 2 * topk
     capacity = _MIN_HASH_CAPACITY
     while capacity < target:

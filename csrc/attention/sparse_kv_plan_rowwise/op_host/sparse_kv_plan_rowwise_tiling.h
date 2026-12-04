@@ -8,7 +8,7 @@
 #include "register/tilingdata_base.h"
 
 namespace optiling {
-BEGIN_TILING_DATA_DEF(SparseKvPlanTilingData)
+BEGIN_TILING_DATA_DEF(SparseKvPlanRowwiseTilingData)
 TILING_DATA_FIELD_DEF(uint64_t, hashCapacity);
 TILING_DATA_FIELD_DEF(uint64_t, workspaceRowElements);
 TILING_DATA_FIELD_DEF(int64_t, maxRows);
@@ -22,7 +22,7 @@ TILING_DATA_FIELD_DEF(int32_t, blockSize);
 TILING_DATA_FIELD_DEF(uint32_t, localMemoryBytes);
 END_TILING_DATA_DEF;
 
-REGISTER_TILING_DATA_CLASS(SparseKvPlan, SparseKvPlanTilingData)
-struct SparseKvPlanCompileInfo {};
+REGISTER_TILING_DATA_CLASS(SparseKvPlanRowwise, SparseKvPlanRowwiseTilingData)
+struct SparseKvPlanRowwiseCompileInfo {};
 }  // namespace optiling
 #endif

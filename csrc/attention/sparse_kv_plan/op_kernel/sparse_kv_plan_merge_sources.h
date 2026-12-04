@@ -2,8 +2,8 @@
  * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
-#ifndef SPARSE_KV_JOINT_PLAN_MERGE_SOURCES_H
-#define SPARSE_KV_JOINT_PLAN_MERGE_SOURCES_H
+#ifndef SPARSE_KV_PLAN_MERGE_SOURCES_H
+#define SPARSE_KV_PLAN_MERGE_SOURCES_H
 
 #include <cstdint>
 

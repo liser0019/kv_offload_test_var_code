@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-#ifndef SPARSE_KV_JOINT_PLAN_WIDE_FALLBACK_H
-#define SPARSE_KV_JOINT_PLAN_WIDE_FALLBACK_H
+#ifndef SPARSE_KV_PLAN_WIDE_FALLBACK_H
+#define SPARSE_KV_PLAN_WIDE_FALLBACK_H
 
 namespace sparse_plan {
 // During lookup the adjacent unique-token and owner arrays form a 128 KiB bitmap.
@@ -253,4 +253,4 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void PlanWideGroupVf(Pl
     }
 }
 } // namespace sparse_plan
-#endif // SPARSE_KV_JOINT_PLAN_WIDE_FALLBACK_H
+#endif // SPARSE_KV_PLAN_WIDE_FALLBACK_H

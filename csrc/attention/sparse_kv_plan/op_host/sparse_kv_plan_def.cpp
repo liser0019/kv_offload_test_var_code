@@ -1,67 +1,55 @@
-/*
- * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
- */
-#include "register/op_def.h"
+// SPDX-License-Identifier: Apache-2.0
+
 #include "register/op_def_registry.h"
 
-namespace ops {
-namespace {
-void AddInt32Input(OpDef& op, const char* name) {
-  op.Input(name)
-      .ParamType(REQUIRED)
-      .DataType({ge::DT_INT32})
-      .Format({ge::FORMAT_ND})
-      .UnknownShapeFormat({ge::FORMAT_ND})
-      .AutoContiguous();
-}
+#include <array>
 
-void AddInt64Input(OpDef& op, const char* name) {
-  op.Input(name)
-      .ParamType(REQUIRED)
-      .DataType({ge::DT_INT64})
-      .Format({ge::FORMAT_ND})
-      .UnknownShapeFormat({ge::FORMAT_ND})
-      .AutoContiguous();
-}
+namespace {
+
+constexpr std::array<const char *, 6> kInputs{"req_ids",          "topk_indices", "stable_prefix_lens",
+                                             "visible_seq_lens", "token_to_req", "active_rows"};
+constexpr std::array<const char *, 11> kOutputs{
+    "last_req_ids", "slot_to_token", "lru_slots", "current_slots", "miss_count", "miss_tokens",
+    "miss_slots", "plan_workspace", "row_modes", "resident_rows", "resident_block_table"};
+
 }  // namespace
 
-class SparseKvPlan : public OpDef {
- public:
-  explicit SparseKvPlan(const char* name) : OpDef(name) {
-    AddInt64Input(*this, "reqIds");
-    AddInt32Input(*this, "topkIndices");
-    AddInt32Input(*this, "stablePrefixLens");
-    AddInt32Input(*this, "visibleSeqLens");
-    AddInt32Input(*this, "tokenToReq");
-    AddInt32Input(*this, "blockTable");
-    AddInt32Input(*this, "activeRows");
-    AddInt64Input(*this, "lastReqIds");
-    AddInt32Input(*this, "slotToToken");
-    AddInt32Input(*this, "lruSlots");
-    AddInt32Input(*this, "currentSlots");
-    AddInt32Input(*this, "missCount");
-    AddInt32Input(*this, "missTokens");
-    AddInt32Input(*this, "missSlots");
-    AddInt32Input(*this, "compactWorkspace");
+namespace ops {
 
-    this->Attr("topk").AttrType(REQUIRED).Int();
-    this->Attr("capacity").AttrType(REQUIRED).Int();
-    this->Attr("maxToken").AttrType(REQUIRED).Int();
-    this->Attr("blockSize").AttrType(REQUIRED).Int();
-    this->Attr("hostNumBlocks").AttrType(REQUIRED).Int();
-
-    OpAICoreConfig config;
-    config.DynamicCompileStaticFlag(true)
-        .DynamicFormatFlag(false)
-        .DynamicRankSupportFlag(false)
-        .DynamicShapeSupportFlag(true)
-        .NeedCheckSupportFlag(false)
-        .PrecisionReduceFlag(false)
-        .ExtendCfgInfo("opFile.value", "sparse_kv_plan_apt");
-    this->AICore().AddConfig("ascend950", config);
-  }
+class SparseKvPlan : public OpDef
+{
+public:
+    explicit SparseKvPlan(const char *name) : OpDef(name)
+    {
+        for (size_t i = 0; i < kInputs.size(); ++i) {
+            this->Input(kInputs[i])
+                .ParamType(REQUIRED)
+                .DataType({i == 0 ? ge::DT_INT64 : ge::DT_INT32})
+                .Format({ge::FORMAT_ND})
+                .UnknownShapeFormat({ge::FORMAT_ND});
+        }
+        for (size_t i = 0; i < kOutputs.size(); ++i) {
+            this->Output(kOutputs[i])
+                .ParamType(REQUIRED)
+                .DataType({i == 0 ? ge::DT_INT64 : ge::DT_INT32})
+                .Format({ge::FORMAT_ND})
+                .UnknownShapeFormat({ge::FORMAT_ND});
+        }
+        this->Attr("capacity").AttrType(REQUIRED).Int();
+        this->Attr("max_token").AttrType(REQUIRED).Int();
+        this->Attr("block_size").AttrType(REQUIRED).Int();
+        OpAICoreConfig config;
+        config.DynamicCompileStaticFlag(true)
+            .DynamicFormatFlag(false)
+            .DynamicRankSupportFlag(false)
+            .DynamicShapeSupportFlag(true)
+            .NeedCheckSupportFlag(false)
+            .PrecisionReduceFlag(false)
+            .ExtendCfgInfo("opFile.value", "sparse_kv_plan")
+            .ExtendCfgInfo("opInterface.value", "sparse_kv_plan");
+        this->AICore().AddConfig("ascend950", config);
+    }
 };
-
 OP_ADD(SparseKvPlan);
+
 }  // namespace ops

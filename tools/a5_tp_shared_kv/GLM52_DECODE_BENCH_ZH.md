@@ -93,7 +93,7 @@ curl -fsS http://127.0.0.1:18050/health
   --warmup 1 --repeat 2 --output "$OUT/smoke-$MODE.json"
 ```
 
-开启组服务日志应出现 `TP-shared Host pool` 和 `SparseKVJointLru`。TP0 的 `requested_backing_bytes` 大于零，其余 rank 为零。两组都应有 `Ascend synthetic KV ready`，并核对日志中的总填充 token 数。关闭组启动参数应显示 `sparse_kv_offload_config.enabled=false`。
+开启组服务日志应出现 `TP-shared Host pool` 和 `SparseKVPlanLru`。TP0 的 `requested_backing_bytes` 大于零，其余 rank 为零。两组都应有 `Ascend synthetic KV ready`，并核对日志中的总填充 token 数。关闭组启动参数应显示 `sparse_kv_offload_config.enabled=false`。
 
 ## 4. 单独测试 1M Decode 容量
 

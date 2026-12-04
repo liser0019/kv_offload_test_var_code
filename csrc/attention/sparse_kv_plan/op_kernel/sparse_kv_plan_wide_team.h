@@ -2,10 +2,10 @@
  * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
-#ifndef SPARSE_KV_JOINT_PLAN_WIDE_TEAM_H
-#define SPARSE_KV_JOINT_PLAN_WIDE_TEAM_H
+#ifndef SPARSE_KV_PLAN_WIDE_TEAM_H
+#define SPARSE_KV_PLAN_WIDE_TEAM_H
 
-#include "sparse_kv_joint_plan_merge_sources.h"
+#include "sparse_kv_plan_merge_sources.h"
 
 #ifndef SPARSE_PLAN_WIDE_HOT_OPT
 #define SPARSE_PLAN_WIDE_HOT_OPT 7
@@ -1137,4 +1137,4 @@ __aicore__ inline int32_t Run(AscendC::TPipe &pipe, AscendC::LocalTensor<int32_t
 }
 } // namespace sparse_plan::wide_pair
 
-#endif // SPARSE_KV_JOINT_PLAN_WIDE_TEAM_H
+#endif // SPARSE_KV_PLAN_WIDE_TEAM_H

@@ -1144,7 +1144,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         # resident buffer capacity is only a storage limit, not a sequence
         # length; using it here corrupts position and causal-mask semantics.
         self._update_resident_seq_lens(manager, decode_seq_lens, layer_name)
-        resident_kv_rows = num_decodes if manager.uses_joint_plan else num_decode_tokens
+        resident_kv_rows = num_decodes if manager.uses_sparse_kv_plan else num_decode_tokens
         (
             resident_k,
             resident_v,
@@ -1170,7 +1170,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             skip_topk=self.skip_topk,
             query_ends=decode_cum_query_lens,
         )
-        if manager.uses_joint_plan:
+        if manager.uses_sparse_kv_plan:
             resident_block_table = resident_block_table.index_select(0, row_to_req)
         decode_attn_output = DeviceOperator.execute_sparse_flash_attention_process(
             self,

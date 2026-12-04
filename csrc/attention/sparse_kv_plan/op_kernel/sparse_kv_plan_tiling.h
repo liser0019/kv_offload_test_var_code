@@ -2,13 +2,13 @@
  * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
-#ifndef SPARSE_KV_JOINT_PLAN_TILING_H
-#define SPARSE_KV_JOINT_PLAN_TILING_H
+#ifndef SPARSE_KV_PLAN_TILING_H
+#define SPARSE_KV_PLAN_TILING_H
 
 #include <climits>
 #include <cstdint>
 
-namespace sparse_kv_joint_plan_config {
+namespace sparse_kv_plan_config {
 
 constexpr uint32_t kPlanThreads = 512U;
 constexpr uint32_t kWarpSize = 32U;
@@ -26,10 +26,10 @@ constexpr uint32_t kTokensPerBitmapWord = 32U;
 static_assert(kPlanThreads % kWarpSize == 0U);
 static_assert(kScanStorageWords * sizeof(int32_t) % 32U == 0U);
 
-} // namespace sparse_kv_joint_plan_config
+} // namespace sparse_kv_plan_config
 
 // Shared byte layout for CANN runtime tiling and the device kernel.
-struct SparseKvJointPlanTiling {
+struct SparseKvPlanTiling {
     int64_t maxRows;
     int64_t topk;
     int64_t capacity;
@@ -38,11 +38,11 @@ struct SparseKvJointPlanTiling {
     int32_t blockSize;
     uint32_t localMemoryBytes;
 };
-static_assert(sizeof(SparseKvJointPlanTiling) == 48, "Sparse KV Plan tiling layout");
-namespace sparse_kv_joint_plan_config {
+static_assert(sizeof(SparseKvPlanTiling) == 48, "Sparse KV Plan tiling layout");
+namespace sparse_kv_plan_config {
 
 inline bool MakeJointTiling(int64_t maxRequests, int64_t maxRows, int64_t capacity, int64_t maxToken, int32_t blockSize,
-                            uint32_t aivCount, SparseKvJointPlanTiling &tiling, uint64_t &workspaceInt32, uint32_t &blockDim)
+                            uint32_t aivCount, SparseKvPlanTiling &tiling, uint64_t &workspaceInt32, uint32_t &blockDim)
 {
     if (aivCount == 0 || maxRequests <= 0 || maxRows <= 0 || maxRows % maxRequests != 0 || maxToken <= 0 ||
         maxToken > kLongContextLimit || blockSize <= 0) {
@@ -98,6 +98,6 @@ inline bool MakeJointTiling(int64_t maxRequests, int64_t maxRows, int64_t capaci
     return true;
 }
 
-} // namespace sparse_kv_joint_plan_config
+} // namespace sparse_kv_plan_config
 
 #endif

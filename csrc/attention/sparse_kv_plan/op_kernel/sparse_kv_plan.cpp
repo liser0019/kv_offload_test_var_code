@@ -17,7 +17,7 @@
  */
 
 #include "basic_api/kernel_operator_scalar_intf.h"
-#include "sparse_kv_joint_plan_common.h"
+#include "sparse_kv_plan_common.h"
 
 #ifndef KERNEL_TASK_TYPE_DEFAULT
 #define KERNEL_TASK_TYPE_DEFAULT(type)
@@ -135,8 +135,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void PrepareQueryGroupV
         groupControl[kNeedsQueryPacking] = 0;
         groupControl[kActiveSourceCount] = 0;
         // Split the merge workspace evenly between input and output records.
-        groupControl[kMergeOutputOffset] = (rows >= 3U ? sparse_kv_joint_plan_config::kFourWayMergeWorkspaceWords :
-                                                         sparse_kv_joint_plan_config::kTwoWayMergeWorkspaceWords) /
+        groupControl[kMergeOutputOffset] = (rows >= 3U ? sparse_kv_plan_config::kFourWayMergeWorkspaceWords :
+                                                         sparse_kv_plan_config::kTwoWayMergeWorkspaceWords) /
                                            2U;
         const int32_t requestIndex = tokenToReq[first];
         // Merge records store the token and original query position in separate words.
@@ -410,8 +410,8 @@ __simt_callee__ __aicore__ inline void LookupResidentsByCompactBitmap(
     const __gm__ int32_t *residentTokens, const __ubuf__ int32_t *uniqueTokens, __ubuf__ int32_t *workspace,
     __ubuf__ uint16_t *slotLookup, uint32_t capacity, uint32_t uniqueCount, int32_t maxToken, int32_t stableEnd)
 {
-    static_assert(kLongContextLimit / 64U + 8192U + 8192U / 2U <= sparse_kv_joint_plan_config::kFourWayMergeWorkspaceWords);
-    static_assert(kLongContextLimit / 64U + 4096U + 4096U / 2U <= sparse_kv_joint_plan_config::kTwoWayMergeWorkspaceWords);
+    static_assert(kLongContextLimit / 64U + 8192U + 8192U / 2U <= sparse_kv_plan_config::kFourWayMergeWorkspaceWords);
+    static_assert(kLongContextLimit / 64U + 4096U + 4096U / 2U <= sparse_kv_plan_config::kTwoWayMergeWorkspaceWords);
     const uint32_t buckets = (static_cast<uint32_t>(maxToken) + 63U) / 64U;
     auto *heads = reinterpret_cast<__ubuf__ uint32_t *>(workspace);
     auto *masks = heads + buckets;
@@ -889,7 +889,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void ReclaimRedundantSl
 }
 
 } // namespace sparse_plan
-#include "sparse_kv_joint_plan_wide_fallback.h"
+#include "sparse_kv_plan_wide_fallback.h"
 namespace sparse_plan {
 
 // Request scheduling and hardware merge.
@@ -1072,7 +1072,7 @@ __aicore__ inline int32_t RunPairedRequest(AscendC::TPipe &pipe, AscendC::LocalT
 
 } // namespace sparse_plan
 
-#include "sparse_kv_joint_plan_wide_team.h"
+#include "sparse_kv_plan_wide_team.h"
 
 namespace sparse_plan {
 __aicore__ inline int32_t RunNarrowPairedRequest(AscendC::TPipe &pipe, AscendC::LocalTensor<int32_t> local,
@@ -1105,8 +1105,8 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
                                       GM_ADDR compactWorkspace, GM_ADDR rowModes, GM_ADDR residentRows,
                                       GM_ADDR residentBlockTable, GM_ADDR tiling)
 {
-    SparseKvJointPlanTiling planTiling;
-    const auto *gm = reinterpret_cast<const __gm__ SparseKvJointPlanTiling *>(tiling);
+    SparseKvPlanTiling planTiling;
+    const auto *gm = reinterpret_cast<const __gm__ SparseKvPlanTiling *>(tiling);
     planTiling.maxRows = gm->maxRows;
     planTiling.topk = gm->topk;
     planTiling.capacity = gm->capacity;
@@ -1275,7 +1275,7 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
 
 } // namespace sparse_plan
 
-extern "C" __global__ __aicore__ void sparse_kv_joint_plan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_ADDR stablePrefixLens,
+extern "C" __global__ __aicore__ void sparse_kv_plan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_ADDR stablePrefixLens,
                                                      GM_ADDR visibleSeqLens, GM_ADDR tokenToReq, GM_ADDR activeRows,
                                                      GM_ADDR lastReqIds, GM_ADDR slotToToken, GM_ADDR lruSlots,
                                                      GM_ADDR currentSlots, GM_ADDR missCount, GM_ADDR missTokens,
@@ -1286,7 +1286,7 @@ extern "C" __global__ __aicore__ void sparse_kv_joint_plan(GM_ADDR reqIds, GM_AD
     (void)workspace;
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     KERNEL_TASK_TYPE(1, KERNEL_TYPE_MIX_AIV_1_0);
-    REGISTER_TILING_DEFAULT(SparseKvJointPlanTiling);
+    REGISTER_TILING_DEFAULT(SparseKvPlanTiling);
     AscendC::InitSocState();
     if (TILING_KEY_IS(1)) {
         sparse_plan::RunOrderedPlan<true>(reqIds, topkIndices, stablePrefixLens, visibleSeqLens, tokenToReq,

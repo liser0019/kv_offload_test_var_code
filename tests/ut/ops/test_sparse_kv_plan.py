@@ -11,25 +11,25 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[3]
 SPEC = importlib.util.spec_from_file_location(
-    "joint_lru", ROOT / "vllm_ascend/distributed/kv_transfer/sparse_kv_offload/sparse_kv_joint_lru.py"
+    "sparse_kv_plan", ROOT / "vllm_ascend/distributed/kv_transfer/sparse_kv_offload/sparse_kv_plan.py"
 )
-joint = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(joint)
+plan_module = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(plan_module)
 
 
-class JointPlanTest(unittest.TestCase):
+class SparseKvPlanTest(unittest.TestCase):
     def test_route(self):
         geometry = [(1, 4096), (2, 4096), (3, 8192), (4, 8192)] + [(width, 16384) for width in range(5, 9)]
         for width, cap in geometry:
-            self.assertTrue(joint.supports_joint_plan(width, 2048, cap, 1048576))
-            self.assertFalse(joint.supports_joint_plan(width, 2048, cap, 1048577))
-            self.assertFalse(joint.supports_joint_plan(width, 1024, cap, 1048576))
+            self.assertTrue(plan_module.supports_sparse_kv_plan(width, 2048, cap, 1048576))
+            self.assertFalse(plan_module.supports_sparse_kv_plan(width, 2048, cap, 1048577))
+            self.assertFalse(plan_module.supports_sparse_kv_plan(width, 1024, cap, 1048576))
         for width, cap in [(0, 4096), (3, 4096), (4, 16384), (8, 8192), (9, 16384)]:
-            self.assertFalse(joint.supports_joint_plan(width, 2048, cap, 1048576))
+            self.assertFalse(plan_module.supports_sparse_kv_plan(width, 2048, cap, 1048576))
 
     def test_ragged_rows_and_padding(self):
         indices = torch.tensor([[5, 1, 1, -1], [4, 3, 8, -1], [4, 1, 2, 0], [7, 7, 7, 7]], dtype=torch.int32)
-        ordered, stable, visible, perm, rank, packed, valid = joint.prepare_joint_rows(
+        ordered, stable, visible, perm, rank, packed, valid = plan_module.prepare_joint_rows(
             indices,
             torch.tensor([11, 12]),
             torch.tensor([0, 0, 1, 0]),
@@ -54,7 +54,7 @@ class JointPlanTest(unittest.TestCase):
 
     def test_rejects_oversize_group(self):
         with self.assertRaisesRegex(RuntimeError, "group width"):
-            joint.prepare_joint_rows(
+            plan_module.prepare_joint_rows(
                 torch.zeros((3, 4), dtype=torch.int32),
                 torch.tensor([11]),
                 torch.zeros(3),
@@ -75,7 +75,7 @@ class JointPlanTest(unittest.TestCase):
                 patch.object(torch.compiler, "is_compiling", return_value=compiling),
                 patch.object(torch, "_assert_async", side_effect=AssertionError("Host assertion during capture")),
             ):
-                ordered, _, visible, _, _, _, valid = joint.prepare_joint_rows(
+                ordered, _, visible, _, _, _, valid = plan_module.prepare_joint_rows(
                     torch.tensor([[0, 1], [0, 1]], dtype=torch.int32),
                     torch.tensor([11, 12]),
                     torch.tensor([0, 0]),
@@ -159,7 +159,7 @@ class JointPlanTest(unittest.TestCase):
                     target[row, slots[row, :count].long(), 0] = self.host_sources[base][source]
 
         with (
-            patch.object(torch.ops._C_ascend, "npu_sparse_kv_joint_plan", plan, create=True),
+            patch.object(torch.ops._C_ascend, "npu_sparse_kv_plan", plan, create=True),
             patch.object(torch.ops._C_ascend, "npu_sparse_kv_transfer", transfer, create=True),
         ):
             for width in (4, 8):
@@ -193,7 +193,7 @@ class JointPlanTest(unittest.TestCase):
         layer2 = (host.view(torch.int16) + 9).view(torch.bfloat16)
         self.host_sources = {tensor.data_ptr(): tensor for tensor in (host, layer2)}
         slots = torch.empty_like(top)
-        planner = joint.SparseKVJointLru(
+        planner = plan_module.SparseKVPlanLru(
             width=width,
             max_requests=2,
             topk=k,
@@ -237,7 +237,7 @@ class JointPlanTest(unittest.TestCase):
         self.assertEqual(planner.descriptors[0].tolist(), [0, 0])
         verify(buffers[0], 0)
 
-    @unittest.skipUnless(os.getenv("JOINT_PLAN_NPU_TEST") == "1", "requires built vLLM Ascend extension on A5")
+    @unittest.skipUnless(os.getenv("SPARSE_KV_PLAN_NPU_TEST") == "1", "requires built vLLM Ascend extension on A5")
     def test_device_chain(self):
         import torch_npu  # noqa: F401
 
@@ -250,7 +250,7 @@ class JointPlanTest(unittest.TestCase):
             with self.subTest(width=width):
                 self.exercise("npu", width)
 
-    @unittest.skipUnless(os.getenv("JOINT_PLAN_NPU_TEST") == "1", "requires built vLLM Ascend extension on A5")
+    @unittest.skipUnless(os.getenv("SPARSE_KV_PLAN_NPU_TEST") == "1", "requires built vLLM Ascend extension on A5")
     def test_device_partitioned_transfer(self):
         import torch_npu  # noqa: F401
 
