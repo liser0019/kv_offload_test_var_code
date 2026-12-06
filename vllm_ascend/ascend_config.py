@@ -759,7 +759,8 @@ class AscendConfig:
                 )
 
         # Sparse C8 derivation. The StoreKVBlock optimization is internal and
-        # enabled only for SFA + Lightning Indexer C8 on PD prefill nodes.
+        # enabled only for SFA + Lightning Indexer C8 on supported PD prefill nodes.
+        from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
         from vllm_ascend.utils import model_uses_sfa_sparse
 
         use_sparse = model_uses_sfa_sparse(vc.model_config)
@@ -780,7 +781,11 @@ class AscendConfig:
                 and not bool(getattr(kv_transfer_config, "is_kv_consumer", False))
             )
         )
-        self._c8_reshape_optim_enabled = self.enable_sparse_li_c8 and is_prefill_node
+        self._c8_reshape_optim_enabled = (
+            self.enable_sparse_li_c8
+            and is_prefill_node
+            and get_current_hardware_profile().supports(HardwareCapability.STORE_KV_BLOCK)
+        )
         quant_config = getattr(vc, "quant_config", None)
         (
             self._sparse_li_c8_layer_ids,
@@ -972,7 +977,7 @@ class AscendConfig:
             return set(), set()
 
         QUANT_SUFFIXES = (".indexer.quant_type", ".indexer.wq_b_weight")
-        VALID_QUANT_TYPES = ("INT8_DYNAMIC", "W8A8_MXFP8")
+        VALID_QUANT_TYPES = ("INT8_DYNAMIC", "FP8_DYNAMIC", "W8A8_MXFP8")
 
         layer_ids: set[int] = set()
         layer_names: set[str] = set()

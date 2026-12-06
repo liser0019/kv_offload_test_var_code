@@ -156,11 +156,13 @@ class TestAscendConfig(TestBase):
             {
                 "model.layers.1.self_attn.indexer.quant_type": "INT8_DYNAMIC",
                 "model.layers.2.self_attn.indexer.quant_type": "BF16",
+                "model.layers.6.self_attn.indexer.quant_type": "FP8_DYNAMIC",
             }
         )
 
         self.assertTrue(config.is_sparse_li_c8_layer("model.layers.1.self_attn.indexer.k_cache"))
         self.assertFalse(config.is_sparse_li_c8_layer("model.layers.2.self_attn.indexer.k_cache"))
+        self.assertTrue(config.is_sparse_li_c8_layer("model.layers.6.self_attn.indexer.k_cache"))
 
     def test_sparse_li_c8_layer_filter_uses_indexer_wq_b_weight(self):
         config = self._make_sparse_li_c8_config(
@@ -1356,23 +1358,27 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         self.assertTrue(config.enable_sparse_sfa_c8)
 
     @_clean_up
+    @patch("vllm_ascend.device.hardware_profile.get_current_hardware_profile")
     @patch("vllm_ascend.utils.model_uses_sfa_sparse")
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_c8_reshape_optim_is_initialized_from_sfa_li_c8_and_pd_role(
         self,
         mock_fix,
         mock_uses_sfa,
+        mock_hardware,
     ):
         cases = (
-            (True, True, "kv_producer", True),
-            (False, True, "kv_producer", False),
-            (True, False, "kv_producer", False),
-            (True, True, "kv_consumer", False),
-            (True, True, "kv_both", False),
-            (True, True, None, False),
+            (AscendDeviceType.A3, True, True, "kv_producer", True),
+            (AscendDeviceType.A5, True, True, "kv_producer", False),
+            (AscendDeviceType.A3, False, True, "kv_producer", False),
+            (AscendDeviceType.A3, True, False, "kv_producer", False),
+            (AscendDeviceType.A3, True, True, "kv_consumer", False),
+            (AscendDeviceType.A3, True, True, "kv_both", False),
+            (AscendDeviceType.A3, True, True, None, False),
         )
-        for uses_sfa, enable_li_c8, kv_role, expected in cases:
-            with self.subTest(uses_sfa=uses_sfa, enable_li_c8=enable_li_c8, kv_role=kv_role):
+        for device, uses_sfa, enable_li_c8, kv_role, expected in cases:
+            with self.subTest(device=device, uses_sfa=uses_sfa, enable_li_c8=enable_li_c8, kv_role=kv_role):
+                mock_hardware.return_value = get_hardware_profile(device)
                 mock_uses_sfa.return_value = uses_sfa
                 vc = VllmConfig()
                 vc.additional_config = {

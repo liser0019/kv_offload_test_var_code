@@ -55,6 +55,7 @@ class HardwareCapability(Enum):
     SFA_DCP_REPLICATED_INDEXER = auto()
     STANDARD_WORKER_PATCHES = auto()
     STANDARD_MAMBA_PATCH = auto()
+    STORE_KV_BLOCK = auto()
     SWIGLU_OAI_MX_QUANT = auto()
     TRITON_BATCH_MEMCPY = auto()
     UNRESTRICTED_MLAPO = auto()
@@ -152,6 +153,7 @@ _STANDARD_CAPABILITIES = frozenset(
         HardwareCapability.SFA_DCP_REPLICATED_INDEXER,
         HardwareCapability.STANDARD_MAMBA_PATCH,
         HardwareCapability.STANDARD_WORKER_PATCHES,
+        HardwareCapability.STORE_KV_BLOCK,
         HardwareCapability.TRITON_BATCH_MEMCPY,
     }
 )
