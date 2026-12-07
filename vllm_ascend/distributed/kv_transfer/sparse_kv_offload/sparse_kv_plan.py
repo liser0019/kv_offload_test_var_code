@@ -5,6 +5,8 @@ import torch
 
 DEFAULT_FULL_TRANSFER_AIV_BLOCKS = 64
 FULL_TRANSFER_MODE = 0
+# RowMode::kReloadAll in the SparseKvPlan device kernel.
+_RELOAD_ALL_ROW_MODE = -2
 
 
 def supports_sparse_kv_plan(width, topk, capacity, max_token):
@@ -127,6 +129,7 @@ class SparseKVPlanLru:
         enable_early_plan_transfer=False,
         owner_transfer_aiv_blocks=DEFAULT_FULL_TRANSFER_AIV_BLOCKS,
         draft_layer_id=-1,
+        reuse_resident_kv=True,
     ):
         self.width, self.topk, self.capacity = width, topk, capacity
         self.max_token, self.block_size, self.host_blocks = max_token, block_size, host_num_blocks
@@ -144,6 +147,7 @@ class SparseKVPlanLru:
         rows = max_requests * width
         self.state = []
         self.host_bases = []
+        row_mode = 0 if reuse_resident_kv else _RELOAD_ALL_ROW_MODE
         for k_base, v_base in zip(host_k_bases, host_v_bases):
             self.host_bases.append(torch.tensor([k_base, v_base], dtype=torch.int64, device=device))
             self.state.append(
@@ -151,7 +155,7 @@ class SparseKVPlanLru:
                     torch.full((rows,), -1, dtype=torch.long, device=device),
                     torch.full((rows, capacity), -1, dtype=torch.int32, device=device),
                     torch.arange(capacity, dtype=torch.int32, device=device).repeat(rows, 1),
-                    torch.zeros(rows, dtype=torch.int32, device=device),
+                    torch.full((rows,), row_mode, dtype=torch.int32, device=device),
                 )
             )
         # All layers share descriptor buffers. A layer reusing the Indexer consumes

@@ -12,8 +12,8 @@ def first_difference(a: list[int], b: list[int]) -> int | None:
     return None
 
 
-def read_arm(root: Path, arm: str):
-    runs = [json.loads((root / f"{arm}.{i}.json").read_text()) for i in range(1, 4)]
+def read_arm(root: Path, arm: str, repeats: int):
+    runs = [json.loads((root / f"{arm}.{i}.json").read_text()) for i in range(1, repeats + 1)]
     recorded = {}
     for run in runs:
         for request in run["requests"]:
@@ -42,11 +42,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", type=Path)
     parser.add_argument("arms", nargs="+", help="First arm is the token-ID reference")
+    parser.add_argument("--repeats", type=int, default=3)
     args = parser.parse_args()
+    if args.repeats < 1:
+        parser.error("--repeats must be positive")
     report = {}
     reference = None
     for arm in args.arms:
-        summary, outputs = read_arm(args.results, arm)
+        summary, outputs = read_arm(args.results, arm, args.repeats)
         if reference is None:
             reference = outputs
         if outputs.keys() != reference.keys():

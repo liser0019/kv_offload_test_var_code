@@ -145,8 +145,10 @@ class SparseKvPlanTest(unittest.TestCase):
                 unique = rows[rows >= 0].unique(sorted=True)
                 slots[group] = torch.where(rows >= 0, torch.searchsorted(unique, rows), -1).int()
                 remaining = 0
-                if last[start] != identity:
-                    last[start] = identity
+                reload_all = modes[start] == plan_module._RELOAD_ALL_ROW_MODE
+                if reload_all or last[start] != identity:
+                    if not reload_all:
+                        last[start] = identity
                     remaining = len(unique)
                     tokens[group].view(-1)[:remaining] = unique
                     destinations[group].view(-1)[:remaining] = torch.arange(remaining)
@@ -184,27 +186,32 @@ class SparseKvPlanTest(unittest.TestCase):
             for width in (4, 8):
                 with self.subTest(width=width):
                     self.exercise("cpu", width)
+                    self.exercise("cpu", width, reuse_resident_kv=False)
 
-    def exercise(self, device, width, *, optimized=False, owner_transfer_aiv_blocks=64):
+    def exercise(self, device, width, *, optimized=False, owner_transfer_aiv_blocks=64,
+                 reuse_resident_kv=True, requests=2):
         k = 2048
         block = 128
         index = torch.arange(k, dtype=torch.int32, device=device)
         if not optimized:
             index = index.flip([0])
-        if width == 4:
-            c, context, cold_misses = 8192, 4096, 3000
-            top = torch.stack([index, index + 952, index, index, index])
+        if width <= 4:
+            c = 4096 if width <= 2 else 8192
+            context = 4096
+            cold_misses = k if width == 1 else 3000
+            first_group = [index, index + 952][:width] + [index] * max(0, width - 2)
         else:
             # Disjoint rows fill the entire 16K cache, so the descriptor list
             # spans all eight rows. The second request still has ragged input.
             c = context = cold_misses = 16384
-            top = torch.stack([index + row * k for row in range(width)] + [index])
-        rows = torch.tensor([0] * width + [1], dtype=torch.int32, device=device)
-        host_blocks = 2 * context // block
-        pages = torch.arange(host_blocks, dtype=torch.int32, device=device).reshape(2, -1)
+            first_group = [index + row * k for row in range(width)]
+        top = torch.stack(first_group + [index] * (requests - 1))
+        rows = torch.tensor([0] * width + list(range(1, requests)), dtype=torch.int32, device=device)
+        host_blocks = requests * context // block
+        pages = torch.arange(host_blocks, dtype=torch.int32, device=device).reshape(requests, -1)
         # Integer payload is reinterpreted as BF16 to keep each source token bit-exact.
         host = (
-            torch.arange(2 * context, dtype=torch.int32, device=device)
+            torch.arange(requests * context, dtype=torch.int32, device=device)
             .short()
             .view(torch.bfloat16)
             .reshape(-1, 1)
@@ -216,7 +223,7 @@ class SparseKvPlanTest(unittest.TestCase):
         slots = torch.empty_like(top)
         planner = plan_module.SparseKVPlanLru(
             width=width,
-            max_requests=2,
+            max_requests=requests,
             topk=k,
             capacity=c,
             max_token=context,
@@ -230,26 +237,29 @@ class SparseKvPlanTest(unittest.TestCase):
             device=device,
             enable_early_plan_transfer=optimized,
             owner_transfer_aiv_blocks=owner_transfer_aiv_blocks,
+            reuse_resident_kv=reuse_resident_kv,
         )
         kw = dict(
             layer_id=0,
-            req_ids=torch.tensor([21, 22], device=device),
+            req_ids=torch.arange(21, 21 + requests, device=device),
             topk_indices=top,
             stable_prefix_lens=torch.full_like(rows, context),
             visible_seq_lens=torch.full_like(rows, context),
             token_to_req=rows,
-            query_ends=torch.tensor([width, width + 1], device=device),
+            query_ends=torch.arange(width, width + requests, device=device),
             block_table=pages,
             ordered_topk=optimized,
         )
-        buffers = [torch.zeros((2, c, 1, 32), dtype=torch.bfloat16, device=device) for _ in range(4)]
+        buffers = [torch.zeros((requests, c, 1, 32), dtype=torch.bfloat16, device=device) for _ in range(4)]
 
         def verify(buf, delta):
             observed = buf.view(torch.int16)[rows.long()[:, None], slots.long(), 0, 0].cpu().int()
-            torch.testing.assert_close(observed, (top + rows[:, None] * context + delta).cpu())
+            torch.testing.assert_close(observed, (top + rows[:, None] * context + delta).short().cpu().int())
 
+        original_state = [tensor.clone() for tensor in planner.state[0]]
+        expected_misses = [cold_misses] + [2048] * (requests - 1)
         planner.plan_and_transfer(**kw, resident_k=buffers[0], resident_v=buffers[1])
-        self.assertEqual(planner.descriptors[0].tolist(), [cold_misses, 2048])
+        self.assertEqual(planner.descriptors[0].tolist(), expected_misses)
         for count, tokens in zip(planner.descriptors[0].tolist(), planner.descriptors[1].cpu(), strict=True):
             self.assertTrue(bool((tokens[1:count] > tokens[:count-1]).all()))
         verify(buffers[0], 0)
@@ -259,9 +269,19 @@ class SparseKvPlanTest(unittest.TestCase):
         )
         verify(buffers[2], 9)
         verify(buffers[3], 9)
+        if not reuse_resident_kv:
+            # The next call must reload every selected token even though the TopK
+            # rows and request IDs match the previous call.
+            host.view(torch.int16).add_(17)
         planner.plan_and_transfer(**kw, resident_k=buffers[0], resident_v=buffers[1])
-        self.assertEqual(planner.descriptors[0].tolist(), [0, 0])
-        verify(buffers[0], 0)
+        self.assertEqual(
+            planner.descriptors[0].tolist(), [0] * requests if reuse_resident_kv else expected_misses
+        )
+        verify(buffers[0], 0 if reuse_resident_kv else 17)
+        verify(buffers[1], 0 if reuse_resident_kv else 17)
+        if not reuse_resident_kv:
+            for current, original in zip(planner.state[0], original_state, strict=True):
+                torch.testing.assert_close(current, original)
 
     @unittest.skipUnless(os.getenv("SPARSE_KV_PLAN_NPU_TEST") == "1", "requires built vLLM Ascend extension on A5")
     def test_device_chain(self):
@@ -277,6 +297,19 @@ class SparseKvPlanTest(unittest.TestCase):
                 self.exercise("npu", width)
                 self.exercise("npu", width, optimized=True)
         self.exercise("npu", 4, optimized=True, owner_transfer_aiv_blocks=32)
+
+    @unittest.skipUnless(os.getenv("SPARSE_KV_PLAN_NPU_TEST") == "1", "requires built vLLM Ascend extension on A5")
+    def test_device_reload_all(self):
+        import torch_npu  # noqa: F401
+
+        from vllm_ascend.utils import bootstrap_custom_op_env
+
+        bootstrap_custom_op_env()
+        import vllm_ascend.vllm_ascend_C  # noqa: F401
+
+        for width, requests in ((1, 2), (2, 2), (4, 2), (4, 20), (4, 40), (8, 2)):
+            with self.subTest(width=width, requests=requests):
+                self.exercise("npu", width, optimized=True, reuse_resident_kv=False, requests=requests)
 
     @unittest.skipUnless(os.getenv("SPARSE_KV_PLAN_NPU_TEST") == "1", "requires built vLLM Ascend extension on A5")
     def test_device_partitioned_transfer(self):

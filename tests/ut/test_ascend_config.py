@@ -721,6 +721,13 @@ class TestSparseKVOffloadConfig(TestBase):
         self.assertFalse(SparseKVOffloadConfig(enable_decode_metadata_reuse=False).enable_decode_metadata_reuse)
         self.assertTrue(SparseKVOffloadConfig(enabled=True, keep_device_kv_cache=True).keep_device_kv_cache)
 
+    def test_reload_selected_kv_requires_standalone_offload(self):
+        self.assertTrue(SparseKVOffloadConfig().reuse_resident_kv)
+        self.assertFalse(SparseKVOffloadConfig(enabled=True, reuse_resident_kv=False).reuse_resident_kv)
+        for options in ({}, {"keep_device_kv_cache": True}, {"use_fused_overlap": True}):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "Reloading selected KV"):
+                SparseKVOffloadConfig(enabled=bool(options), reuse_resident_kv=False, **options)
+
     def test_plan_owner_transfer_aiv_limit(self):
         config = SparseKVOffloadConfig(enabled=True, plan_owner_transfer_aiv_blocks=32)
         self.assertEqual(config.plan_owner_transfer_aiv_blocks, 32)

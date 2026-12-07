@@ -651,6 +651,7 @@ class SparseKVOffloadManager:
             sparse_kv_offload_config.enable_layer_prefetch
             or sparse_kv_offload_config.enable_early_plan_transfer
             or sparse_kv_offload_config.enable_ordered_plan_input
+            or not sparse_kv_offload_config.reuse_resident_kv
             or sparse_kv_offload_config.plan_owner_transfer_aiv_blocks != 64
         ) and not self.uses_sparse_kv_plan:
             raise ValueError("The configured KV optimization requires Atlas A5 and SparseKvPlan")
@@ -955,6 +956,7 @@ class SparseKVOffloadManager:
                 "enable_early_plan_transfer": self.sparse_kv_offload_config.enable_early_plan_transfer,
                 "owner_transfer_aiv_blocks": self.sparse_kv_offload_config.plan_owner_transfer_aiv_blocks,
                 "draft_layer_id": self.mtp_layer_id,
+                "reuse_resident_kv": self.sparse_kv_offload_config.reuse_resident_kv,
             }
             if self.uses_sparse_kv_plan
             else {"max_rows": self.max_num_topk_rows}

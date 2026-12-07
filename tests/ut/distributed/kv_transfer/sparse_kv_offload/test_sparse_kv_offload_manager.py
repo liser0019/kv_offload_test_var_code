@@ -395,6 +395,7 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
             enable_layer_prefetch=False,
             enable_early_plan_transfer=False,
             enable_ordered_plan_input=False,
+            reuse_resident_kv=True,
             enable_decode_metadata_reuse=False,
             plan_owner_transfer_aiv_blocks=64,
             a5_host_pool_scope="tp_shared",

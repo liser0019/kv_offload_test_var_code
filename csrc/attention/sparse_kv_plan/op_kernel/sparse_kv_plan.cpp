@@ -51,7 +51,7 @@ __simt_callee__ __aicore__ inline __ubuf__ uint16_t *ResidentSlotLookup(__ubuf__
 __simt_callee__ __aicore__ inline void InitializeColdGroup(const PlanBuffers &buffers, int64_t first, int64_t end,
                                                            __ubuf__ uint16_t *queryToUid,
                                                            __ubuf__ int32_t *uniqueTokens, __ubuf__ int32_t *lruStaging,
-                                                           __ubuf__ int32_t *groupControl, uint32_t thread)
+                                                           __ubuf__ int32_t *groupControl, uint32_t thread, bool reloadAll)
 {
     constexpr uint32_t threadCount = kPlanThreads;
     const uint32_t uniqueCount = static_cast<uint32_t>(groupControl[kUniqueCount]),
@@ -68,12 +68,18 @@ __simt_callee__ __aicore__ inline void InitializeColdGroup(const PlanBuffers &bu
     const uint32_t unused = buffers.capacity - uniqueCount, queryCount = rows * buffers.topk;
     // Reset has no valid resident/hit. Assign uid directly to identity slot uid.
     // This fuses cache initialization and fill; no intermediate owner/flags/partition.
-    for (uint32_t slot = thread; slot < buffers.capacity; slot += threadCount) {
-        const int32_t token = slot < uniqueCount ? uniqueTokens[slot] : -1;
-        buffers.slotToToken[slotBase + slot] = token;
-        lruStaging[slot] = static_cast<int32_t>(slot < unused ? uniqueCount + slot : slot - unused);
-        if (slot < uniqueCount) {
-            buffers.missTokens[queryBase + slot] = token;
+    if (!reloadAll) {
+        for (uint32_t slot = thread; slot < buffers.capacity; slot += threadCount) {
+            buffers.slotToToken[slotBase + slot] = slot < uniqueCount ? uniqueTokens[slot] : -1;
+            lruStaging[slot] = static_cast<int32_t>(slot < unused ? uniqueCount + slot : slot - unused);
+            if (slot < uniqueCount) {
+                buffers.missTokens[queryBase + slot] = uniqueTokens[slot];
+                buffers.missSlots[queryBase + slot] = static_cast<int32_t>(slot);
+            }
+        }
+    } else {
+        for (uint32_t slot = thread; slot < uniqueCount; slot += threadCount) {
+            buffers.missTokens[queryBase + slot] = uniqueTokens[slot];
             buffers.missSlots[queryBase + slot] = static_cast<int32_t>(slot);
         }
     }
@@ -101,12 +107,14 @@ __simt_callee__ __aicore__ inline void InitializeColdGroup(const PlanBuffers &bu
                                                            static_cast<int32_t>(buffers.topk);
         }
         // Preserve the empirical thread-1 mode-publication workaround. No extra output.
-        if (thread == 1U) {
+        if (thread == 1U && !reloadAll) {
             buffers.rowModes[row] = rows == 1U ? kSingleRow : (rowInGroup == 0U ? kSharedLeader : kSharedFollower);
         }
     }
     if (thread == 0U) {
-        buffers.lastReqIds[first] = buffers.reqIds[requestIndex];
+        if (!reloadAll) {
+            buffers.lastReqIds[first] = buffers.reqIds[requestIndex];
+        }
         groupControl[kDescriptorTailCount] = queryCount - uniqueCount;
         groupControl[kDescriptorCount] = uniqueCount;
         groupControl[kGroupStatus] = kGroupCommitted;
@@ -531,12 +539,14 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void PrepareResidentPla
     auto *assignmentsOrLru = uniqueTokens + buffers.capacity;
     const int32_t requestIndex = buffers.tokenToReq[first];
     const int64_t requestId = buffers.reqIds[requestIndex];
-    const bool reset = buffers.rowModes[first] != (end - first == 1 ? kSingleRow : kSharedLeader) ||
+    const int32_t mode = buffers.rowModes[first];
+    const bool reset = mode != (end - first == 1 ? kSingleRow : kSharedLeader) ||
                        buffers.lastReqIds[first] != requestId;
     if (reset) {
         asc_syncthreads();
         auto *queryToUid = reinterpret_cast<__ubuf__ uint16_t *>(groupData);
-        InitializeColdGroup(buffers, first, end, queryToUid, uniqueTokens, assignmentsOrLru, groupControl, threadIdx.x);
+        InitializeColdGroup(buffers, first, end, queryToUid, uniqueTokens, assignmentsOrLru, groupControl, threadIdx.x,
+                            mode == kReloadAll);
         return;
     }
     ClassifyResidentSlots(buffers, first, end, uniqueTokens, assignmentsOrLru, groupControl);
@@ -1028,13 +1038,15 @@ __aicore__ inline int32_t RunPairedRequest(AscendC::TPipe &pipe, AscendC::LocalT
         return kGroupRejected;
     }
     const int64_t requestId = buffers.reqIds[buffers.tokenToReq[first]];
-    const bool reset = buffers.rowModes[first] != (Rows == 1U ? kSingleRow : kSharedLeader) || buffers.lastReqIds[first] != requestId;
+    const int32_t mode = buffers.rowModes[first];
+    const bool reloadAll = mode == kReloadAll;
+    const bool reset = mode != (Rows == 1U ? kSingleRow : kSharedLeader) || buffers.lastReqIds[first] != requestId;
     if constexpr (Rows == 1U) {
         if (reset) {
             // Pair members must observe the previous identity before either writes the new state.
             AscendC::SyncAll<true>();
             asc_vf_call<CommitColdSingleRow>(dim3(kPlanThreads), buffers, first, requestId,
-                                             control[kValidBegin], control[kValidEnd], upperRange);
+                                             control[kValidBegin], control[kValidEnd], upperRange, reloadAll);
             WaitForVector(pipe);
             control[kDescriptorTailCount] = 0;
             return kGroupCommitted;
@@ -1059,10 +1071,10 @@ __aicore__ inline int32_t RunPairedRequest(AscendC::TPipe &pipe, AscendC::LocalT
     WriteWords(pipe, exchange + (upperRange ? dual_aiv::kSummaryWords : 0U), local[Layout::kLocalSummary], count);
     AscendC::SyncAll<true>();
     ReadWords(pipe, local[Layout::kPeerSummary], exchange + (upperRange ? 0U : dual_aiv::kSummaryWords), count);
-    asc_vf_call<CommitRange<Rows>>(dim3(kPlanThreads), scan, first, upperRange, reset, requestId, buffers);
+    asc_vf_call<CommitRange<Rows>>(dim3(kPlanThreads), scan, first, upperRange, reset, reloadAll, requestId, buffers);
     WaitForVector(pipe);
     const int32_t status = control[kGroupStatus];
-    if (status == kGroupCommitted && (reset || upperRange)) {
+    if (status == kGroupCommitted && !reloadAll && (reset || upperRange)) {
         // On reset each AIV produces half the LRU. On reuse the upper AIV owns the full update.
         const uint32_t offset = reset && upperRange ? Layout::kSlots / 2U : 0U;
         WriteWords(pipe, lru + offset, local[Layout::kLruOutput + offset], reset ? Layout::kSlots / 2U : Layout::kSlots);
@@ -1229,7 +1241,8 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
                 WaitForVector(pipe);
             }
             if (groupControl[kGroupStatus] == kGroupCommitted) {
-                CopyStagedOutputs(pipe, local, groupControl, first, topk, capacity, lruSlots, missTokens, missSlots);
+                CopyStagedOutputs(pipe, local, groupControl, first, topk, capacity, lruSlots, missTokens, missSlots,
+                              buffers.rowModes[first] != kReloadAll);
             } else {
                 AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
                 AscendC::WriteGmBypassDCache<int32_t>(errors + first, -1);
@@ -1265,7 +1278,8 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
             }
         }
         if (groupControl[kGroupStatus] == kGroupCommitted) {
-            CopyStagedOutputs(pipe, local, groupControl, first, topk, capacity, lruSlots, missTokens, missSlots);
+            CopyStagedOutputs(pipe, local, groupControl, first, topk, capacity, lruSlots, missTokens, missSlots,
+                              buffers.rowModes[first] != kReloadAll);
         } else {
             AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
             AscendC::WriteGmBypassDCache<int32_t>(errors + first, -1);

@@ -40,6 +40,8 @@ struct PlanBuffers {
     int64_t maxRequests;
 };
 enum RowMode : int32_t {
+    // Fixed by the caller for reload-all Decode. The kernel leaves this mode intact.
+    kReloadAll = -2,
     kSingleRow = 0,
     kSharedLeader = 1,
     kSharedFollower = 2,
@@ -196,7 +198,8 @@ enum Header : uint32_t {
 // On reset the visible token rank is also its assigned slot. Each AIV owns
 // disjoint halves of all four outputs and of the new cache state.
 __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void CommitColdSingleRow(
-    const PlanBuffers buffers, int64_t first, int64_t requestId, uint32_t begin, uint32_t end, bool upperRange)
+    const PlanBuffers buffers, int64_t first, int64_t requestId, uint32_t begin, uint32_t end, bool upperRange,
+    bool reloadAll)
 {
     constexpr uint32_t slots = RangeLayout<1U>::kSlots;
     const uint32_t thread = threadIdx.x;
@@ -212,12 +215,16 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void CommitColdSingleRo
         asc_stcg(buffers.missTokens + queryBase + i, token);
         asc_stcg(buffers.missSlots + queryBase + i, slot);
         asc_stcg(buffers.currentSlots + queryBase + i, current);
-        asc_stcg(buffers.slotToToken + cacheBase + i, token);
-        asc_stcg(buffers.slotToToken + cacheBase + kTopK + i, int32_t{-1});
+        if (!reloadAll) {
+            asc_stcg(buffers.slotToToken + cacheBase + i, token);
+            asc_stcg(buffers.slotToToken + cacheBase + kTopK + i, int32_t{-1});
+        }
     }
-    const uint32_t orderOffset = upperRange ? slots / 2U : 0U;
-    for (uint32_t i = orderOffset + thread; i < orderOffset + slots / 2U; i += kPlanThreads) {
-        asc_stcg(buffers.lruSlots + cacheBase + i, static_cast<int32_t>(i < unused ? count + i : i - unused));
+    if (!reloadAll) {
+        const uint32_t orderOffset = upperRange ? slots / 2U : 0U;
+        for (uint32_t i = orderOffset + thread; i < orderOffset + slots / 2U; i += kPlanThreads) {
+            asc_stcg(buffers.lruSlots + cacheBase + i, static_cast<int32_t>(i < unused ? count + i : i - unused));
+        }
     }
     if (upperRange) {
         return;
@@ -229,9 +236,11 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void CommitColdSingleRo
     if (thread == 0U) {
         buffers.missCount[first] = static_cast<int32_t>(count);
         buffers.residentRows[first] = first;
-        buffers.lastReqIds[first] = requestId;
+        if (!reloadAll) {
+            buffers.lastReqIds[first] = requestId;
+        }
     }
-    if (thread == 1U) {
+    if (thread == 1U && !reloadAll) {
         buffers.rowModes[first] = kSingleRow;
     }
 }
@@ -502,7 +511,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void ClassifyResidentsF
 
 template <uint32_t Rows>
 __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void CommitRange(__ubuf__ int32_t *scan, int64_t first,
-                                                                          bool upperRange, bool reset, int64_t reqId,
+                                                                          bool upperRange, bool reset, bool reloadAll, int64_t reqId,
                                                                           PlanBuffers buffers)
 {
     using Layout = RangeLayout<Rows>;
@@ -593,11 +602,13 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void CommitRange(__ubuf
         if (!reset)
             owners[uid] = static_cast<int32_t>(slot);
         // Each rank and its assigned physical slot belongs to exactly one shard.
-        asc_stcg(buffers.slotToToken + cacheBase + slot, uniqueTokens[uid]);
+        if (!reloadAll) {
+            asc_stcg(buffers.slotToToken + cacheBase + slot, uniqueTokens[uid]);
+        }
         asc_stcg(buffers.missTokens + queryBase + rank, uniqueTokens[uid]);
         asc_stcg(buffers.missSlots + queryBase + rank, static_cast<int32_t>(slot));
     }
-    if (!upperRange && reset) {
+    if (!upperRange && reset && !reloadAll) {
         for (uint32_t slot = allUnique + thread; slot < Layout::kSlots; slot += kPlanThreads)
             asc_stcg(buffers.slotToToken + cacheBase + slot, int32_t{-1});
     }
@@ -621,7 +632,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void CommitRange(__ubuf
                 asc_stcg(rowCurrent + pos, int32_t{-1});
         }
     }
-    if (upperRange && reset) {
+    if (upperRange && reset && !reloadAll) {
         const uint32_t unused = Layout::kSlots - misses;
         for (uint32_t order = Layout::kSlots / 2U + thread; order < Layout::kSlots; order += kPlanThreads)
             lruOutput[order] = static_cast<int32_t>(order < unused ? misses + order : order - unused);
@@ -631,7 +642,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void CommitRange(__ubuf
             control[kGroupStatus] = kGroupCommitted;
         return;
     }
-    if (reset) {
+    if (reset && !reloadAll) {
         const uint32_t unused = Layout::kSlots - misses;
         const uint32_t endOrder = Layout::kSlots / 2U;
         for (uint32_t order = thread; order < endOrder; order += kPlanThreads)
@@ -649,11 +660,13 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void CommitRange(__ubuf
             buffers.missCount[rowIndex] = left <= 0 ? 0 : left < kTopK ? left : kTopK;
             buffers.residentRows[rowIndex] = first;
         }
-        if (thread == 1U)
+        if (thread == 1U && !reloadAll)
             buffers.rowModes[rowIndex] = Rows == 1U ? kSingleRow : (r == 0U ? kSharedLeader : kSharedFollower);
     }
     if (thread == 0U) {
-        buffers.lastReqIds[first] = reqId;
+        if (!reloadAll) {
+            buffers.lastReqIds[first] = reqId;
+        }
         control[kDescriptorTailCount] = Rows * kTopK - misses;
         control[kDescriptorCount] = misses;
         control[kGroupStatus] = kGroupCommitted;

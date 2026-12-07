@@ -256,7 +256,7 @@ __simt_callee__ __aicore__ inline uint32_t FindEvictionWord(const __ubuf__ int32
 
 __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void CommitRange(__ubuf__ int32_t *scan, PlanBuffers b,
                                                                           int64_t first, uint32_t rows, uint32_t shard,
-                                                                          uint32_t shards, bool reset,
+                                                                          uint32_t shards, bool reset, bool reloadAll,
                                                                           int64_t requestId)
 {
     const uint32_t thread = threadIdx.x;
@@ -350,7 +350,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void CommitRange(__ubuf
             }
         }
         asc_syncthreads();
-    } else {
+    } else if (!reloadAll) {
         const uint32_t start = shard * (b.capacity / shards);
         for (uint32_t slot = start + thread; slot < start + b.capacity / shards; slot += kPlanThreads) {
             if (slot >= misses) {
@@ -373,7 +373,9 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void CommitRange(__ubuf
             if ((entry & kPublishToken) && (reset || (assignment & kMissOwnerFlag))) {
                 const uint32_t rank = reset ? assignment : (assignment >> kOwnerRankShift) & kPackedSlotIndexMask;
                 const int32_t token = b.topkIndices[queryBase + i];
-                asc_stcg(resident + slot, token);
+                if (!reloadAll) {
+                    asc_stcg(resident + slot, token);
+                }
                 asc_stcg(b.missTokens + queryBase + rank, token);
                 asc_stcg(b.missSlots + queryBase + rank, slot);
             }
@@ -412,11 +414,11 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void CommitRange(__ubuf
                     misses <= published ? 0U : (misses - published < kWideTopK ? misses - published : kWideTopK);
                 b.residentRows[first + r] = first;
             }
-            if (thread == 1U) {
+            if (thread == 1U && !reloadAll) {
                 b.rowModes[first + r] = r == 0U ? kSharedLeader : kSharedFollower;
             }
         }
-        if (thread == 0U) {
+        if (thread == 0U && !reloadAll) {
             b.lastReqIds[first] = requestId;
         }
     }
@@ -1083,7 +1085,8 @@ __aicore__ inline int32_t Run(AscendC::TPipe &pipe, AscendC::LocalTensor<int32_t
         return kGroupRejected;
     }
     const int64_t requestId = b.reqIds[request];
-    const bool reset = b.rowModes[first] != kSharedLeader || b.lastReqIds[first] != requestId;
+    const int32_t mode = b.rowModes[first];
+    const bool reset = mode != kSharedLeader || b.lastReqIds[first] != requestId;
     int32_t stable = b.maxToken;
     for (uint32_t row = 0; row < rows; ++row) {
         const int32_t limit = b.stablePrefixLens[first + row];
@@ -1126,7 +1129,7 @@ __aicore__ inline int32_t Run(AscendC::TPipe &pipe, AscendC::LocalTensor<int32_t
     dual_aiv::WriteWords(pipe, exchange + shard * count, local[kLocal], count);
     AscendC::SyncAll<true>();
     dual_aiv::ReadWords(pipe, local[kPeer], exchange, count * shards);
-    asc_vf_call<CommitRange>(dim3(kPlanThreads), scan, b, first, rows, shard, shards, reset, requestId);
+    asc_vf_call<CommitRange>(dim3(kPlanThreads), scan, b, first, rows, shard, shards, reset, mode == kReloadAll, requestId);
     WaitForVector(pipe);
     if (ctrl[kGroupStatus] == kGroupCommitted && ctrl[kDescriptorTailCount] != 0) {
         CopyStagedOutputs(pipe, local, ctrl, first, kWideTopK, b.capacity, reinterpret_cast<GM_ADDR>(b.lruSlots),

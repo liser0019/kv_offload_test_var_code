@@ -240,14 +240,15 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void PlanWideGroupVf(Pl
     auto *unique = data + b.capacity / 2U;
     auto *owner = unique + b.capacity;
     auto *partition = reinterpret_cast<__ubuf__ uint16_t *>(owner + b.capacity);
-    const bool reset = b.rowModes[first] != kSharedLeader || b.lastReqIds[first] != b.reqIds[b.tokenToReq[first]];
+    const int32_t mode = b.rowModes[first];
+    const bool reset = mode != kSharedLeader || b.lastReqIds[first] != b.reqIds[b.tokenToReq[first]];
     const uint32_t used = BuildWideIndex(b, first, end - first, scan, ctrl, unique, map, partition, reset);
     if (threadIdx.x == 0U) {
         ctrl[kUniqueCount] = used;
     }
     asc_syncthreads();
     if (reset) {
-        InitializeColdGroup(b, first, end, map, unique, owner, ctrl, threadIdx.x);
+        InitializeColdGroup(b, first, end, map, unique, owner, ctrl, threadIdx.x, mode == kReloadAll);
     } else {
         AllocateWideSlots(b, first, used, scan, ctrl, owner, partition);
     }

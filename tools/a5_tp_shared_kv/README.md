@@ -152,3 +152,25 @@ npu-run submit 2 --minutes 25 -- /usr/bin/bash "$PWD/tools/a5_tp_shared_kv/moe_o
 The launcher prints the new results directory. `comparison.json` includes the
 three samples per arm and their token-ID differences. To inspect options
 without a lease, run `bash tools/a5_tp_shared_kv/moe_overlap/run.sh ours_serial --print-config`.
+
+### Serial Decode with and without resident reuse
+
+Pass `--lru` to compare `ours_serial` and `ours_serial_no_lru` on the same
+snapshots. Both arms use serial Plan, Transfer and Attention, with the same
+Indexer, IndexShare and MTP query packing. The candidate sets
+`sparse_kv_offload_config.reuse_resident_kv=false`. Each Plan still merges
+the visible TopK rows of a request and produces one descriptor per unique
+token. Each layer loads that entire selection, including tokens selected on
+previous steps. The Plan skips resident classification and leaves cache
+ownership and LRU metadata untouched. The existing Plan ABI and resident
+buffer capacity are shared by both arms. Build the updated A5 custom
+operator package before running either arm.
+
+```bash
+npu-run submit 2 --minutes 25 -- /usr/bin/bash \
+  "$PWD/tools/a5_tp_shared_kv/moe_overlap/compare_moe_overlap.sh" --lru
+```
+
+Use `REPEATS=1 OUTPUT_TOKENS=96` for a smoke test. The checker compares
+token IDs, verifies Prefill handoff and target and draft ACLGraph replay,
+and checks that cross-layer KV prefetch stayed disabled for both arms.

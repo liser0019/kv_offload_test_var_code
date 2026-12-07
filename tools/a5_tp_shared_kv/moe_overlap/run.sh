@@ -19,18 +19,19 @@ peer=${PEER_DIR:-"$run/peer"}
 source_root=${SOURCE_DIR:-"$(cd -- "$run/../../.." && pwd)"}
 
 case "$stage" in
-    ours_serial) prefetch=false ;;
-    ours_moe_overlap) prefetch=true ;;
-    *) echo "Expected ours_serial or ours_moe_overlap" >&2; exit 2 ;;
+    ours_serial) prefetch=false; reuse_resident=true ;;
+    ours_moe_overlap) prefetch=true; reuse_resident=true ;;
+    ours_serial_no_lru) prefetch=false; reuse_resident=false ;;
+    *) echo "Expected ours_serial, ours_moe_overlap or ours_serial_no_lru" >&2; exit 2 ;;
 esac
 tp=1
 max_scheduled=$(( local_batch * 4 ))
 graph=$(python3 -S -c 'import json,sys; n=int(sys.argv[1]); print(json.dumps({"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[i*4 for i in range(1,n+1)]}))' "$local_batch")
-config=$(python3 -S - "$snapshots" "$prefetch" "${HOST_GIB:-8}" <<'PY'
+config=$(python3 -S - "$snapshots" "$prefetch" "$reuse_resident" "${HOST_GIB:-8}" <<'PY'
 import json
 import sys
 
-path, prefetch, host_gib = sys.argv[1:]
+path, prefetch, reuse_resident, host_gib = sys.argv[1:]
 print(json.dumps({
     "kv_connector": "PrefixSnapshotConnector",
     "kv_connector_module_path": "integration.prefix_snapshot",
@@ -53,6 +54,7 @@ print(json.dumps({
         "dram_size_per_dp_GB": int(host_gib),
         "use_fused_overlap": False,
         "enable_layer_prefetch": prefetch == "true",
+        "reuse_resident_kv": reuse_resident == "true",
         "enable_early_plan_transfer": False,
         "enable_sorted_tail_transfer": False,
         "enable_ordered_plan_input": True,

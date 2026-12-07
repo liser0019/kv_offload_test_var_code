@@ -9,18 +9,23 @@ export PROMPT_POOL_SIZE=${PROMPT_POOL_SIZE:-2}
 export INPUT_LENGTH=${INPUT_LENGTH:-8192}
 export FIRST_SAMPLE=${FIRST_SAMPLE:-60}
 export OUTPUT_TOKENS=${OUTPUT_TOKENS:-256}
-export REPEATS=3
+export REPEATS=${REPEATS:-3}
 result_root=${RESULT_ROOT:-$PWD}
 mkdir -p "$result_root"
-RESULT_DIR=$(mktemp -d "$result_root/moe-overlap.XXXXXX")
+case "${1:---overlap}" in
+    --overlap) candidate=ours_moe_overlap; label=moe-overlap ;;
+    --lru) candidate=ours_serial_no_lru; label=resident-reuse ;;
+    *) echo "Usage: $0 [--overlap|--lru]" >&2; exit 2 ;;
+esac
+RESULT_DIR=$(mktemp -d "$result_root/$label.XXXXXX")
 export RESULT_DIR
 printf 'Decode results in %s\n' "$RESULT_DIR"
 
-for stage in ours_serial ours_moe_overlap; do
+for stage in ours_serial "$candidate"; do
     /usr/bin/bash "$PWD/run.sh" "$stage" --print-config > "$RESULT_DIR/$stage.config.json"
     /usr/bin/bash "$PWD/run.sh" "$stage"
 done
-python3 "$PWD/compare.py" "$RESULT_DIR" ours_serial ours_moe_overlap | tee "$RESULT_DIR/comparison.json"
+python3 "$PWD/compare.py" "$RESULT_DIR" ours_serial "$candidate" --repeats "$REPEATS" | tee "$RESULT_DIR/comparison.json"
 python3 - "$RESULT_DIR" <<'PY'
 import json
 import re

@@ -1415,6 +1415,7 @@ class SparseKVOffloadConfig:
     enable_early_plan_transfer: bool = False
     enable_sorted_tail_transfer: bool = False
     enable_ordered_plan_input: bool = False
+    reuse_resident_kv: bool = True
     # Target layers can share request metadata on the A5 standalone Decode path.
     enable_decode_metadata_reuse: bool = True
     plan_owner_transfer_aiv_blocks: int = 64
@@ -1439,6 +1440,10 @@ class SparseKVOffloadConfig:
             not self.enabled or self.keep_device_kv_cache or self.use_fused_overlap
         ):
             raise ValueError("Plan owner transfer controls require Decode-only standalone SFA")
+        if not self.reuse_resident_kv and (
+            not self.enabled or self.keep_device_kv_cache or self.use_fused_overlap
+        ):
+            raise ValueError("Reloading selected KV every step requires Decode-only standalone sparse KV offload")
         if self.enable_sorted_tail_transfer and not self.enable_layer_prefetch:
             raise ValueError("Sorted tail transfer requires cross-layer KV prefetch")
         return self
