@@ -1412,6 +1412,12 @@ class SparseKVOffloadConfig:
     use_fused_overlap: bool = False
     enable_layer_prefetch: bool = False
     layer_prefetch_aiv_blocks: int = 32
+    enable_early_plan_transfer: bool = False
+    enable_sorted_tail_transfer: bool = False
+    enable_ordered_plan_input: bool = False
+    # Target layers can share request metadata on the A5 standalone Decode path.
+    enable_decode_metadata_reuse: bool = True
+    plan_owner_transfer_aiv_blocks: int = 64
 
     @model_validator(mode="after")
     def _validate_values(self):
@@ -1423,8 +1429,18 @@ class SparseKVOffloadConfig:
             raise ValueError("sparse_kv_offload_config.a5_shared_pool_port_base must be in [1, 65535]")
         if not 1 <= self.layer_prefetch_aiv_blocks <= 64:
             raise ValueError("sparse_kv_offload_config.layer_prefetch_aiv_blocks must be in [1, 64]")
-        if self.enable_layer_prefetch and (not self.enabled or self.keep_device_kv_cache or self.use_fused_overlap):
-            raise ValueError("Cross-layer KV prefetch requires Decode-only sparse KV offload with standalone SFA")
+        if not 1 <= self.plan_owner_transfer_aiv_blocks <= 64:
+            raise ValueError("sparse_kv_offload_config.plan_owner_transfer_aiv_blocks must be in [1, 64]")
+        if (self.enable_layer_prefetch or self.enable_early_plan_transfer) and (
+            not self.enabled or self.keep_device_kv_cache or self.use_fused_overlap
+        ):
+            raise ValueError("KV transfer overlap requires Decode-only sparse KV offload with standalone SFA")
+        if self.plan_owner_transfer_aiv_blocks != 64 and (
+            not self.enabled or self.keep_device_kv_cache or self.use_fused_overlap
+        ):
+            raise ValueError("Plan owner transfer controls require Decode-only standalone SFA")
+        if self.enable_sorted_tail_transfer and not self.enable_layer_prefetch:
+            raise ValueError("Sorted tail transfer requires cross-layer KV prefetch")
         return self
 
     @classmethod

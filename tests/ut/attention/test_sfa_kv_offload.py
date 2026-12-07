@@ -363,6 +363,28 @@ def test_fused_overlap_common_inputs_are_reused_only_within_one_forward():
     )
 
 
+def test_joint_decode_rows_reuse_is_scoped_to_one_forward_and_layout():
+    impl = AscendSFAKVOffloadImpl.__new__(AscendSFAKVOffloadImpl)
+    manager = SimpleNamespace(resident_block_table_npu=torch.tensor([[0, 1], [2, 3]], dtype=torch.int32))
+    request_rows = torch.tensor([0, 0, 1], dtype=torch.int32)
+    query_ends = torch.tensor([2, 3], dtype=torch.int32)
+    kv_lens = torch.tensor([9, 12], dtype=torch.int32)
+    metadata = SimpleNamespace(cum_query_lens=query_ends, seq_lens=kv_lens)
+    with patch("vllm_ascend.attention.sfa_kv_offload.get_forward_context", return_value=SimpleNamespace()) as context:
+        first = impl._get_joint_decode_rows(manager, metadata, request_rows, query_ends, kv_lens, 2)
+        assert impl._get_joint_decode_rows(manager, metadata, request_rows, query_ends, kv_lens, 2) is first
+        other_metadata = SimpleNamespace(cum_query_lens=query_ends, seq_lens=kv_lens)
+        assert impl._get_joint_decode_rows(manager, other_metadata, request_rows, query_ends, kv_lens, 2) is not first
+        kv_lens.add_(1)
+        context.return_value = SimpleNamespace()
+        next_step = impl._get_joint_decode_rows(manager, metadata, request_rows, query_ends, kv_lens, 2)
+
+    torch.testing.assert_close(first.query_lens, torch.tensor([2, 1], dtype=torch.int32))
+    torch.testing.assert_close(first.seq_lens, torch.tensor([8, 9, 12], dtype=torch.int32))
+    torch.testing.assert_close(first.resident_block_table, torch.tensor([[0, 1], [0, 1], [2, 3]], dtype=torch.int32))
+    torch.testing.assert_close(next_step.seq_lens, first.seq_lens + 1)
+
+
 def test_resident_views_slices_request_rows_separately_from_token_rows():
     # Joint Plan with MTP3: 2 requests (kv_rows=2), 8 decode tokens (rows=8),
     # 2 pages per request (topk_buffer_size=8, block_size=4).

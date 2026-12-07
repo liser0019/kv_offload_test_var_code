@@ -82,6 +82,10 @@ class IndexerWrapper(nn.Module):
         return self.impl.enable_sparse_li_c8
 
     @property
+    def topk_is_position_ordered(self) -> bool:
+        return getattr(self.impl, "enable_ordered_quant_lightning_indexer", False) is True
+
+    @property
     def num_cache_tensors(self) -> int:
         return self.impl.num_cache_tensors
 

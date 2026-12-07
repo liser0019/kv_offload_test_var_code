@@ -67,6 +67,13 @@ class _FusedOverlapDecodeCommonInputs(NamedTuple):
     full_q_actual_seq: torch.Tensor
 
 
+class _JointDecodeRows(NamedTuple):
+    row_to_req: torch.Tensor
+    seq_lens: torch.Tensor
+    query_lens: torch.Tensor
+    resident_block_table: torch.Tensor
+
+
 def _fsa_selection_status_stride(topk: int) -> int:
     return (
         (topk + 1 + _FSA_SELECTION_STATUS_ALIGNMENT - 1)
@@ -310,6 +317,48 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             token_kv_lens.to(dtype=output_dtype).contiguous(),
             request_query_lens.to(dtype=output_dtype).contiguous(),
         )
+
+    def _get_joint_decode_rows(
+        self,
+        manager,
+        attn_metadata: M,
+        token_to_req: torch.Tensor,
+        actual_seq_lengths_query: torch.Tensor,
+        actual_seq_lengths_key: torch.Tensor,
+        num_decodes: int,
+    ) -> _JointDecodeRows:
+        # Target layers in an attention group receive the same metadata object.
+        # The forward context scopes reuse to one model call. During ACLGraph
+        # capture the device operations are recorded once and replay each step.
+        context = get_forward_context()
+        cache = getattr(context, "_sparse_kv_joint_decode_rows", None)
+        if cache is None:
+            cache = {}
+            context._sparse_kv_joint_decode_rows = cache
+        key = (
+            id(attn_metadata),
+            id(actual_seq_lengths_query),
+            id(actual_seq_lengths_key),
+            id(manager),
+            num_decodes,
+            token_to_req.numel(),
+        )
+        cached = cache.get(key)
+        if cached is not None:
+            logger.info_once("Sparse KV Plan reuses decode row metadata across target layers.")
+            return cached
+
+        row_to_req = token_to_req.to(dtype=torch.int64)
+        seq_lens, query_lens = self._compute_decode_token_lengths(
+            row_to_req,
+            actual_seq_lengths_query[:num_decodes],
+            actual_seq_lengths_key[:num_decodes],
+            token_to_req.numel(),
+        )
+        resident_block_table = manager.resident_block_table_npu[:num_decodes].index_select(0, row_to_req)
+        cached = _JointDecodeRows(row_to_req, seq_lens, query_lens, resident_block_table)
+        cache[key] = cached
+        return cached
 
     def _offload_layer_name(self) -> str:
         layer_name = self.layer_name or self._current_layer_name
@@ -1102,15 +1151,31 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             return self._pad_to_input_tokens(attn_output, ql_nope.shape[0])
 
         token_to_req = attn_metadata.token_to_req[:num_decode_tokens]
-        row_to_req = token_to_req.to(dtype=torch.int64)
         decode_cum_query_lens = actual_seq_lengths_query[:num_decodes]
-        decode_seq_lens, decode_query_lens = self._compute_decode_token_lengths(
-            row_to_req,
-            decode_cum_query_lens,
-            actual_seq_lengths_key[:num_decodes],
-            num_decode_tokens,
-        )
         layer_id = manager._get_offload_layer_id(layer_name)
+        cached_rows = None
+        if (
+            manager.uses_sparse_kv_plan
+            and manager.sparse_kv_offload_config.enable_decode_metadata_reuse
+            and not manager.sparse_kv_offload_config.keep_device_kv_cache
+            and num_prefills == 0
+            and layer_id != manager.mtp_layer_id
+            and is_forward_context_available()
+            and actual_seq_lengths_query is attn_metadata.cum_query_lens
+            and actual_seq_lengths_key is attn_metadata.seq_lens
+        ):
+            cached_rows = self._get_joint_decode_rows(
+                manager, attn_metadata, token_to_req, actual_seq_lengths_query, actual_seq_lengths_key, num_decodes
+            )
+            row_to_req, decode_seq_lens, decode_query_lens, _ = cached_rows
+        else:
+            row_to_req = token_to_req.to(dtype=torch.int64)
+            decode_seq_lens, decode_query_lens = self._compute_decode_token_lengths(
+                row_to_req,
+                decode_cum_query_lens,
+                actual_seq_lengths_key[:num_decodes],
+                num_decode_tokens,
+            )
         # MTP can reuse Indexer output only after compacting its rows.  It
         # therefore still needs a device Plan for the new row mapping.
         reuse_simt_plan = manager.uses_simt_lru and self.skip_topk and layer_id != manager.mtp_layer_id
@@ -1155,6 +1220,14 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         ) = self._resident_views(manager, layer_name, num_decode_tokens, kv_rows=resident_kv_rows)
         request_ids = attn_metadata.req_ids_tensor[:num_decodes]
         decode_req_ids = request_ids if manager.uses_simt_lru else torch.index_select(request_ids, 0, row_to_req)
+        ordered_topk = (
+            manager.uses_sparse_kv_plan
+            and run_lru_plan
+            and not self.skip_topk
+            and manager.sparse_kv_offload_config.enable_ordered_plan_input
+            and self.has_indexer
+            and self.indexer.topk_is_position_ordered
+        )
         manager.onload_topk_kv(
             layer_name,
             num_decode_tokens,
@@ -1169,8 +1242,11 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             capturing=self._in_graph_runtime(),
             skip_topk=self.skip_topk,
             query_ends=decode_cum_query_lens,
+            **({"ordered_topk": True} if ordered_topk else {}),
         )
-        if manager.uses_sparse_kv_plan:
+        if cached_rows is not None:
+            resident_block_table = cached_rows.resident_block_table
+        elif manager.uses_sparse_kv_plan:
             resident_block_table = resident_block_table.index_select(0, row_to_req)
         decode_attn_output = DeviceOperator.execute_sparse_flash_attention_process(
             self,

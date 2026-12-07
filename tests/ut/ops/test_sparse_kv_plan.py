@@ -68,6 +68,25 @@ class SparseKvPlanTest(unittest.TestCase):
                 2,
             )
 
+    def test_ordered_input_matches_generic_with_page_holes_and_padding(self):
+        indices = torch.tensor([[0, 1, 2, 3], [0, 2, 4, -1], [1, 3, 5, -1], [0, 1, 2, 3]], dtype=torch.int32)
+        args = (
+            indices, torch.tensor([11, 12]), torch.tensor([0, 0, 1, 0]),
+            torch.tensor([2, 3]), torch.tensor([4, 4, 6, 6]), torch.tensor([4, 5, 6, 6]),
+            torch.tensor([[-1, 0, 1], [0, -1, 1]]), 4, 2, 32, 2,
+        )
+        baseline = plan_module.prepare_joint_rows(*args)
+        fast = plan_module.prepare_joint_rows(*args, ordered_topk=True)
+        for i in (0, 1, 2, 5, 6):
+            torch.testing.assert_close(fast[i], baseline[i])
+        self.assertIsNone(fast[3])
+        packed, valid = baseline[5:7]
+        restored = torch.empty_like(indices).scatter_(
+            1, baseline[3], torch.where(valid[:, None], baseline[0][packed].gather(1, baseline[4]), -1)
+        )
+        fast_restored = torch.where(valid[:, None], fast[0][packed].gather(1, fast[4]), -1)
+        torch.testing.assert_close(fast_restored, restored)
+
     def test_capture_masks_mismatched_query_mapping_without_host_assert(self):
         for compiling, capturing in ((False, True), (True, False)):
             with (
@@ -166,10 +185,12 @@ class SparseKvPlanTest(unittest.TestCase):
                 with self.subTest(width=width):
                     self.exercise("cpu", width)
 
-    def exercise(self, device, width):
+    def exercise(self, device, width, *, optimized=False, owner_transfer_aiv_blocks=64):
         k = 2048
         block = 128
-        index = torch.arange(k, dtype=torch.int32, device=device).flip([0])
+        index = torch.arange(k, dtype=torch.int32, device=device)
+        if not optimized:
+            index = index.flip([0])
         if width == 4:
             c, context, cold_misses = 8192, 4096, 3000
             top = torch.stack([index, index + 952, index, index, index])
@@ -207,6 +228,8 @@ class SparseKvPlanTest(unittest.TestCase):
             host_v_bases=[host.data_ptr(), layer2.data_ptr()],
             current_slots=slots,
             device=device,
+            enable_early_plan_transfer=optimized,
+            owner_transfer_aiv_blocks=owner_transfer_aiv_blocks,
         )
         kw = dict(
             layer_id=0,
@@ -217,6 +240,7 @@ class SparseKvPlanTest(unittest.TestCase):
             token_to_req=rows,
             query_ends=torch.tensor([width, width + 1], device=device),
             block_table=pages,
+            ordered_topk=optimized,
         )
         buffers = [torch.zeros((2, c, 1, 32), dtype=torch.bfloat16, device=device) for _ in range(4)]
 
@@ -226,6 +250,8 @@ class SparseKvPlanTest(unittest.TestCase):
 
         planner.plan_and_transfer(**kw, resident_k=buffers[0], resident_v=buffers[1])
         self.assertEqual(planner.descriptors[0].tolist(), [cold_misses, 2048])
+        for count, tokens in zip(planner.descriptors[0].tolist(), planner.descriptors[1].cpu(), strict=True):
+            self.assertTrue(bool((tokens[1:count] > tokens[:count-1]).all()))
         verify(buffers[0], 0)
         verify(buffers[1], 0)
         planner.transfer_reused_plan(
@@ -249,6 +275,8 @@ class SparseKvPlanTest(unittest.TestCase):
         for width in (4, 8):
             with self.subTest(width=width):
                 self.exercise("npu", width)
+                self.exercise("npu", width, optimized=True)
+        self.exercise("npu", 4, optimized=True, owner_transfer_aiv_blocks=32)
 
     @unittest.skipUnless(os.getenv("SPARSE_KV_PLAN_NPU_TEST") == "1", "requires built vLLM Ascend extension on A5")
     def test_device_partitioned_transfer(self):
@@ -288,6 +316,29 @@ class SparseKvPlanTest(unittest.TestCase):
         copy(2)
         self.assertEqual(resident_k.view(torch.int16)[:, :, 0].tolist(), [[34, 5, 0, 32], [4, 2, 37, 0]])
         self.assertEqual(resident_v.view(torch.int16)[:, :, 0].tolist(), [[50, 21, 0, 48], [20, 18, 53, 0]])
+        expected_k, expected_v = resident_k.clone(), resident_v.clone()
+        sorted_tokens, order = tokens.sort(dim=1)
+        sorted_slots = slots.gather(1, order)
+        tokens.copy_(sorted_tokens)
+        slots.copy_(sorted_slots)
+        resident_k.zero_()
+        resident_v.zero_()
+        copy(1)
+        host_k.view(torch.int16).sub_(32)
+        host_v.view(torch.int16).sub_(32)
+        # Tail-only copy must preserve the existing history while reading the
+        # same selected tail bytes as the general transfer.
+        copy(3)
+        self.assertEqual(resident_k.view(torch.int16)[:, :, 0].tolist(), [[2, 37, 0, 0], [36, 34, 5, 0]])
+        self.assertEqual(resident_v.view(torch.int16)[:, :, 0].tolist(), [[18, 53, 0, 16], [52, 50, 21, 0]])
+        resident_k.zero_()
+        resident_v.zero_()
+        copy(1)
+        host_k.view(torch.int16).add_(32)
+        host_v.view(torch.int16).add_(32)
+        copy(3)
+        torch.testing.assert_close(resident_k.view(torch.int16).cpu(), expected_k.view(torch.int16).cpu())
+        torch.testing.assert_close(resident_v.view(torch.int16).cpu(), expected_v.view(torch.int16).cpu())
 
 
 if __name__ == "__main__":

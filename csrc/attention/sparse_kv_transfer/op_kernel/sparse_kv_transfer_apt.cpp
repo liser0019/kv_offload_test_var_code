@@ -11,7 +11,7 @@ namespace {
 constexpr uint32_t TRANSFER_BUFFER_COUNT = 2U;
 constexpr uint32_t TRANSFER_CHUNK_BYTES = 16U * 1024U;
 constexpr uint32_t PREFETCH_CHUNK_BYTES = 1024U;  // One GLM MLA K row.
-enum class CopyMode { All, History, Tail };
+enum class CopyMode { All, History, Tail, SortedTail };
 static_assert(TRANSFER_CHUNK_BYTES % 32U == 0U, "UB chunk must be 32-byte aligned");
 static_assert(PREFETCH_CHUNK_BYTES % 32U == 0U, "UB chunk must be 32-byte aligned");
 
@@ -99,8 +99,17 @@ class SparseKvTransferRuntimeKernel {
         }
       }
 
-      for (int64_t index = first; index < count; index += aivNum_) {
+      for (int64_t step = first; step < count; step += aivNum_) {
+        // Joint Plan emits misses in ascending logical-token order. Start at
+        // the end so each AIV reads only its tail entries and the first history
+        // entry it encounters, even when the miss list is large.
+        const int64_t index = mode == CopyMode::SortedTail ? count - 1 - step : step;
         const int32_t token = missTokens_[rowMissBase + index];
+        if constexpr (mode == CopyMode::SortedTail) {
+          if (token < stableEnd) {
+            break;
+          }
+        }
         if (token < 0) {
           continue;
         }
@@ -237,7 +246,9 @@ extern "C" __global__ __aicore__ void sparse_kv_transfer(GM_ADDR missCount, GM_A
               tilingData.maxRequests, tilingData.topk, tilingData.capacity, tilingData.maxNumBlocks,
               tilingData.hostNumBlocks, tilingData.blockSize, tilingData.tokenSizeBytesK, tilingData.tokenSizeBytesV,
               stablePrefixLens, tilingData.queryWidth);
-  if (TILING_KEY_IS(1)) {
+  if (TILING_KEY_IS(3)) {
+    kernel.Process<CopyMode::SortedTail>();
+  } else if (TILING_KEY_IS(1)) {
     kernel.Process<CopyMode::History>();
   } else if (TILING_KEY_IS(2)) {
     kernel.Process<CopyMode::Tail>();

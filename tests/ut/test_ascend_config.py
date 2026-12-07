@@ -716,6 +716,17 @@ class TestShortRequestFirstConfig(TestBase):
 
 
 class TestSparseKVOffloadConfig(TestBase):
+    def test_decode_metadata_reuse_defaults_on_and_can_be_disabled(self):
+        self.assertTrue(SparseKVOffloadConfig().enable_decode_metadata_reuse)
+        self.assertFalse(SparseKVOffloadConfig(enable_decode_metadata_reuse=False).enable_decode_metadata_reuse)
+        self.assertTrue(SparseKVOffloadConfig(enabled=True, keep_device_kv_cache=True).keep_device_kv_cache)
+
+    def test_plan_owner_transfer_aiv_limit(self):
+        config = SparseKVOffloadConfig(enabled=True, plan_owner_transfer_aiv_blocks=32)
+        self.assertEqual(config.plan_owner_transfer_aiv_blocks, 32)
+        with self.assertRaisesRegex(ValueError, "plan_owner_transfer_aiv_blocks"):
+            SparseKVOffloadConfig(enabled=True, plan_owner_transfer_aiv_blocks=0)
+
     def test_a5_tp_shared_pool_preconditions(self):
         self.assertEqual(SparseKVOffloadConfig().a5_host_pool_scope, "rank_local")
         vllm_config = SimpleNamespace(

@@ -647,8 +647,13 @@ class SparseKVOffloadManager:
             sparse_kv_offload_config,
             device_type=self.device_type,
         )
-        if sparse_kv_offload_config.enable_layer_prefetch and not self.uses_sparse_kv_plan:
-            raise ValueError("Cross-layer KV prefetch requires Atlas A5 and SparseKvPlan")
+        if (
+            sparse_kv_offload_config.enable_layer_prefetch
+            or sparse_kv_offload_config.enable_early_plan_transfer
+            or sparse_kv_offload_config.enable_ordered_plan_input
+            or sparse_kv_offload_config.plan_owner_transfer_aiv_blocks != 64
+        ) and not self.uses_sparse_kv_plan:
+            raise ValueError("The configured KV optimization requires Atlas A5 and SparseKvPlan")
         self._layer_prefetch: SparseKVLayerPrefetch | None = None
         self.max_num_topk_rows = min(
             self.max_num_tokens,
@@ -947,6 +952,9 @@ class SparseKVOffloadManager:
                 "width": self.decode_width,
                 "max_requests": min(self.max_num_reqs, self.max_num_topk_rows),
                 "enable_layer_prefetch": self.sparse_kv_offload_config.enable_layer_prefetch,
+                "enable_early_plan_transfer": self.sparse_kv_offload_config.enable_early_plan_transfer,
+                "owner_transfer_aiv_blocks": self.sparse_kv_offload_config.plan_owner_transfer_aiv_blocks,
+                "draft_layer_id": self.mtp_layer_id,
             }
             if self.uses_sparse_kv_plan
             else {"max_rows": self.max_num_topk_rows}
@@ -965,9 +973,12 @@ class SparseKVOffloadManager:
             current_slots=self.current_slots_npu,
             device=device,
         )
+        if (
+            self.sparse_kv_offload_config.enable_layer_prefetch
+            or self.sparse_kv_offload_config.plan_owner_transfer_aiv_blocks != 64
+        ) and not hasattr(_sparse_kv_ops(), "npu_sparse_kv_transfer_subset"):
+            raise RuntimeError("Rebuild the A5 custom operators and vLLM Ascend extension for KV transfer controls")
         if self.sparse_kv_offload_config.enable_layer_prefetch:
-            if not hasattr(_sparse_kv_ops(), "npu_sparse_kv_transfer_subset"):
-                raise RuntimeError("Rebuild the A5 custom operators and vLLM Ascend extension for KV prefetch")
             successors = shared_layer_successors(
                 self.offload_layer_names,
                 self.vllm_config.model_config.hf_text_config.indexer_types,
@@ -1498,6 +1509,7 @@ class SparseKVOffloadManager:
         capturing: bool = False,
         skip_topk: bool = False,
         query_ends: torch.Tensor | None = None,
+        ordered_topk: bool = False,
     ):
         result = self._onload_topk_kv_impl(
             layer_name,
@@ -1513,6 +1525,7 @@ class SparseKVOffloadManager:
             capturing,
             skip_topk,
             **({"query_ends": query_ends} if self.uses_sparse_kv_plan else {}),
+            **({"ordered_topk": True} if self.uses_sparse_kv_plan and ordered_topk else {}),
         )
         if (
             self.a5_tp_shared_host_pool
@@ -1555,6 +1568,7 @@ class SparseKVOffloadManager:
         capturing: bool = False,
         skip_topk: bool = False,
         query_ends: torch.Tensor | None = None,
+        ordered_topk: bool = False,
     ) -> None:
         del num_reqs, current_slots_npu
         layer_id = self._get_offload_layer_id(layer_name)
@@ -1569,9 +1583,12 @@ class SparseKVOffloadManager:
         if prefetch is not None and prefetch.consume(layer_id, reuse_previous_plan):
             # exec_kv has already written the new verification window on this
             # stream. The main stream has also joined the stable-history copy.
-            self._transfer_layer_subset(
-                layer_id, block_table, KVTransferMode.TAIL, min(TAIL_TRANSFER_AIV_LIMIT, prefetch.aiv_blocks)
+            tail_mode = (
+                KVTransferMode.SORTED_TAIL
+                if self.sparse_kv_offload_config.enable_sorted_tail_transfer
+                else KVTransferMode.TAIL
             )
+            self._transfer_layer_subset(layer_id, block_table, tail_mode, min(TAIL_TRANSFER_AIV_LIMIT, prefetch.aiv_blocks))
         elif reuse_previous_plan:
             self.simt_lru.transfer_reused_plan(
                 layer_id=layer_id,
@@ -1589,6 +1606,7 @@ class SparseKVOffloadManager:
                     {
                         "query_ends": query_ends,
                         "capturing": capturing or getattr(self, "a5_graph_execution", False),
+                        "ordered_topk": ordered_topk and layer_id != self.mtp_layer_id,
                     }
                     if self.uses_sparse_kv_plan
                     else {}

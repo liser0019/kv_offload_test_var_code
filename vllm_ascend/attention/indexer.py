@@ -7,6 +7,7 @@ import torch_npu
 from torch import nn
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import get_tp_group
+from vllm.logger import logger
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -184,6 +185,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 self.c8_k_scale_cache_dtype = torch.float16
 
         if self.enable_ordered_quant_lightning_indexer:
+            logger.info("Using Ordered QuantLightningIndexer for %s", self.k_cache.prefix)
             try:
                 bootstrap_custom_op_env()
                 import vllm_ascend.vllm_ascend_C  # type: ignore[import-untyped]  # noqa: F401, PLC0415

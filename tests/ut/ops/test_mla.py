@@ -327,6 +327,9 @@ class TestIndexerWrapper(TestBase):
         mock_backend_cls.assert_called_once_with(vllm_indexer, 64)
         self.assertIs(wrapper.impl, mock_backend_cls.return_value)
         self.assertIs(wrapper.k_cache, wrapper.impl.k_cache)
+        self.assertFalse(wrapper.topk_is_position_ordered)
+        wrapper.impl.enable_ordered_quant_lightning_indexer = True
+        self.assertTrue(wrapper.topk_is_position_ordered)
 
         wrapper("hidden", "q_c", "cos", "sin", "k_hidden", "meta", False)
         wrapper.impl.assert_called_once_with("hidden", "q_c", "cos", "sin", "k_hidden", "meta", False)

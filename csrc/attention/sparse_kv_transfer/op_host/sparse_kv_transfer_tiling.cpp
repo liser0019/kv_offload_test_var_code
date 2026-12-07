@@ -45,7 +45,7 @@ static ge::graphStatus SparseKvTransferTiling(gert::TilingContext* context) {
   const int64_t hostNumBlocks = *attrs->GetInt(3);
   const int64_t tokenSizeBytesK = *attrs->GetInt(4);
   const int64_t tokenSizeBytesV = *attrs->GetInt(5);
-  const int64_t copyMode = *attrs->GetInt(6);  // 0: all, 1: history, 2: tail.
+  const int64_t copyMode = *attrs->GetInt(6);  // 0: all, 1: history, 2: tail, 3: sorted tail.
   const int64_t aivBlocks = *attrs->GetInt(7);
   if (maxRows <= 0 || maxRequests <= 0 || maxNumBlocks <= 0 || topk <= 0 || capacity <= 0 || blockSize <= 0 ||
       hostNumBlocks <= 0 || tokenSizeBytesK <= 0 || tokenSizeBytesV <= 0) {
@@ -55,7 +55,7 @@ static ge::graphStatus SparseKvTransferTiling(gert::TilingContext* context) {
     return Fail(context, "SparseKvTransfer token size exceeds int32 kernel limits");
   }
 
-  if (copyMode < 0 || copyMode > 2 || aivBlocks <= 0 || aivBlocks > TRANSFER_BLOCKS) {
+  if (copyMode < 0 || copyMode > 3 || aivBlocks <= 0 || aivBlocks > TRANSFER_BLOCKS) {
     return Fail(context, "SparseKvTransfer received an invalid copy mode or AIV limit");
   }
 

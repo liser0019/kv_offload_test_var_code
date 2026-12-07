@@ -3161,6 +3161,14 @@ class NPUModelRunner(GPUModelRunner):
             if force_uniform_decode is None
             else force_uniform_decode
         )
+        glm_decode = force_uniform_decode is None and getattr(self.drafter, "glm_consumer_graph", False)
+        if glm_decode:
+            if max_num_scheduled_tokens > self.uniform_decode_query_len:
+                raise RuntimeError("GLM decode consumer received a prefill-sized query")
+            # The first step after restoring KV can have a single query per request.
+            # Reserve a captured slot for each request, preserving its true query ends.
+            num_tokens_padded = max(num_tokens_padded, num_reqs * self.uniform_decode_query_len)
+            uniform_decode = True
         # Encoder-decoder models only support CG for decoder_step > 0 (no enc_output
         # is present). Also, chunked-prefill is disabled, so batch are uniform.
         has_encoder_output = self.model_config.is_encoder_decoder and num_encoder_reqs > 0
@@ -3216,6 +3224,8 @@ class NPUModelRunner(GPUModelRunner):
                 # Assert to make sure the agreed upon token count is correct otherwise
                 # num_tokens_across_dp will no-longer be valid
                 assert batch_descriptor.num_tokens == num_tokens_padded
+        if glm_decode and cudagraph_mode != CUDAGraphMode.FULL:
+            raise RuntimeError(f"Missing GLM target FULL graph for {num_tokens_padded} tokens")
         cudagraph_stats = None
         if self.vllm_config.observability_config.cudagraph_metrics:
             cudagraph_stats = CUDAGraphStat(

@@ -220,14 +220,17 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
         self.use_cuda_graph = self.runner._use_aclgraph() and not self.speculative_config.enforce_eager
         self._raise_if_padded_drafter_batch_disabled_and_full_graph_enabled()
 
-        # GLM series models: speculative decoding does not yet support running
-        # the draft model in graph mode. Force the draft model to always use
-        # eager mode. This is equivalent to the user adding
-        # `"enforce_eager": true` to the `--speculative-config`, and keeps
-        # the target model's graph-mode setting untouched.
-        # TODO(lilinsiman): Remove this code segment after future versions of the GLM
-        # series models support graph input for speculative inference.
-        if _is_glm_model(self.vllm_config.model_config):
+        # A GLM-5.2 decode consumer replays all MTP iterations in a single ACLGraph.
+        kv = vllm_config.kv_transfer_config
+        self.glm_consumer_graph = bool(
+            self.use_cuda_graph and self.method == "mtp" and kv
+            and kv.is_kv_consumer and not kv.is_kv_producer
+            and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+            and vllm_config.parallel_config.tensor_parallel_size == 1
+            and vllm_config.model_config.hf_text_config.model_type == "glm_moe_dsa"
+        )
+        self.glm_rotary_buffers = {}
+        if _is_glm_model(self.vllm_config.model_config) and not self.glm_consumer_graph:
             if self.use_cuda_graph:
                 logger.warning(
                     "GLM series models with speculative decoding currently do "
@@ -766,6 +769,15 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
                     if self.dcp_size > 1 and draft_index > 0:
                         assert self.block_table_tensor_clone is not None, "block_table_tensor_clone is not init"
                         common_attn_metadata.block_table_tensor = self.block_table_tensor_clone[:num_reqs]
+                    if self.glm_consumer_graph and draft_index:
+                        # Later MTP iterations advance one query per active request.
+                        common_attn_metadata.query_start_loc = self.query_start_loc_group[draft_index][:num_reqs + 1]
+                        common_attn_metadata.query_start_loc.copy_(self.arange[:num_reqs + 1])
+                        common_attn_metadata.query_start_loc_cpu = torch.from_numpy(self.token_arange_np[:num_reqs + 1])
+                        common_attn_metadata.num_actual_tokens = num_reqs
+                        common_attn_metadata.max_query_len = 1
+                        common_attn_metadata.decode_token_per_req = 1
+                        common_attn_metadata.token_to_req = self.arange[:num_reqs]
                     per_layer_attn_metadata = self._build_multi_group_graph_capture_metadata(
                         common_attn_metadata, draft_index
                     )
@@ -811,6 +823,8 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
         else:
             inputs_embeds = None
 
+        if self.glm_consumer_graph and aclgraph_runtime_mode == CUDAGraphMode.FULL:
+            self._stage_glm_rotary(multi_steps_attn_metadata)
         self.token_indices_to_sample.fill_(0)
 
         with set_ascend_forward_context(
@@ -846,6 +860,19 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
             forward_context = get_forward_context()
             if forward_context.cudagraph_runtime_mode == CUDAGraphMode.FULL and not _EXTRA_CTX.capturing:
                 self._update_full_graph_params(forward_context, num_tokens, multi_steps_attn_metadata)
+
+    def _stage_glm_rotary(self, metadatas):
+        for i, layers in enumerate(metadatas):
+            # GLM-5.2 uses one prediction head across all MTP iterations.
+            meta = next(iter(layers.values()))
+            for name in ("cos", "sin", "positions"):
+                value = getattr(meta, name)
+                key = (i, name)
+                if key not in self.glm_rotary_buffers:
+                    self.glm_rotary_buffers[key] = value.new_zeros((self.max_num_tokens, *value.shape[1:]))
+                buffer = self.glm_rotary_buffers[key][:value.shape[0]]
+                buffer.copy_(value)
+                setattr(meta, name, buffer)
 
     def _update_full_graph_params_if_needed(
         self,
@@ -935,10 +962,14 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
 
         has_lora = len(self.runner.input_batch.lora_id_to_lora_request) > 0
         uniform_decode = target_model_batch_desc.uniform
+        dispatch_tokens = num_tokens
+        if self.glm_consumer_graph:
+            uniform_decode = True
+            dispatch_tokens = max(num_tokens, batch_size * self.runner.uniform_decode_query_len)
 
         if self.use_cuda_graph:
             _, batch_descriptor = self.runner.cudagraph_dispatcher.dispatch(
-                num_tokens=num_tokens, uniform_decode=uniform_decode, has_lora=has_lora
+                num_tokens=dispatch_tokens, uniform_decode=uniform_decode, has_lora=has_lora
             )
             num_input_tokens = batch_descriptor.num_tokens
         else:
@@ -959,6 +990,8 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
             aclgraph_runtime_mode = CUDAGraphMode.NONE
             batch_descriptor = None
 
+        if self.glm_consumer_graph and aclgraph_runtime_mode != CUDAGraphMode.FULL:
+            raise RuntimeError(f"Missing GLM MTP draft FULL graph for {num_input_tokens} tokens")
         if aclgraph_runtime_mode == CUDAGraphMode.FULL:
             # TODO: Due to the inconsistency between the proposer `dispatcher` and model runner, this padding
             # should have been done in model runner but not. For example, at prefill stage, target model
@@ -1139,6 +1172,8 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
                         per_layer_attn_metadata[layer_name] = attn_metadata
                 multi_steps_attn_metadata.append(per_layer_attn_metadata)
 
+        if self.glm_consumer_graph:
+            self._stage_glm_rotary(multi_steps_attn_metadata)
         token_indices_to_sample_len = token_indices_to_sample.shape[0]
         self.token_indices_to_sample[:token_indices_to_sample_len].copy_(token_indices_to_sample)
         self.token_indices_to_sample[token_indices_to_sample_len:].fill_(0)

@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 class KVTransferMode(IntEnum):
     HISTORY = 1
     TAIL = 2
+    SORTED_TAIL = 3
 
 
 @dataclass(slots=True)
