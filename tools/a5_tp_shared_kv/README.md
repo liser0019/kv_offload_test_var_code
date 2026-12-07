@@ -127,3 +127,28 @@ can be run from the repository root after loading the freshly installed ops:
 ```bash
 SPARSE_KV_PLAN_NPU_TEST=1 python -m unittest tests.ut.ops.test_sparse_kv_plan
 ```
+
+### Real KV snapshot A/B
+
+`moe_overlap/compare_moe_overlap.sh` runs `ours_serial` and `ours_moe_overlap`
+sequentially in one two-card lease. Both use TP1, DP2+EP2, global batch 4,
+MTP3, `FULL_DECODE_ONLY`, an 8,192-token prompt and 256 output tokens by
+default. Both enable ordered QLI and decode metadata reuse. Their only config
+difference is `enable_layer_prefetch`. Group-owner early transfer and the
+sorted-tail candidate are disabled in both arms.
+
+Set `PD_RUNTIME_ROOT` to the runtime with `env/`, `vllm028/` and `mf_clean/`.
+Set `MODEL`, `INPUT_IDS` and `SNAPSHOT_DIR` to the matching checkpoint, token
+IDs and C8 Prefill snapshots. Set `PEER_DIR` to the KV snapshot connector
+checkout containing `integration/prefix_snapshot.py` and
+`deploy/snapshot_bench.py`. Set `ORDERED_BUILD_ROOT` to the build containing
+`vendor/vendors/qli_replay_transformer` and `SOURCE_DIR` to the framework
+checkout with the matching compiled Python extension.
+
+```bash
+npu-run submit 2 --minutes 25 -- /usr/bin/bash "$PWD/tools/a5_tp_shared_kv/moe_overlap/compare_moe_overlap.sh"
+```
+
+The launcher prints the new results directory. `comparison.json` includes the
+three samples per arm and their token-ID differences. To inspect options
+without a lease, run `bash tools/a5_tp_shared_kv/moe_overlap/run.sh ours_serial --print-config`.
