@@ -11,7 +11,8 @@ model=${MODEL:-}
 ids=${INPUT_IDS:-}
 length=${INPUT_LENGTH:-8192}
 output_tokens=${OUTPUT_TOKENS:-256}
-max_model_len=${MAX_MODEL_LEN:-$((length + output_tokens + 128))}
+output_headroom=$((output_tokens + 128 > 1024 ? output_tokens + 128 : 1024))
+max_model_len=${MAX_MODEL_LEN:-$((length + output_headroom))}
 if (( output_tokens < 17 || max_model_len < length + output_tokens )); then
     echo "Need at least 17 output tokens and MAX_MODEL_LEN >= INPUT_LENGTH + OUTPUT_TOKENS" >&2
     exit 2
