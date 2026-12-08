@@ -127,6 +127,7 @@ class SparseKVPlanLru:
         device,
         enable_layer_prefetch=False,
         enable_early_plan_transfer=False,
+        enable_plan_request_miss_counts=False,
         owner_transfer_aiv_blocks=DEFAULT_FULL_TRANSFER_AIV_BLOCKS,
         draft_layer_id=-1,
         reuse_resident_kv=True,
@@ -165,6 +166,8 @@ class SparseKVPlanLru:
         self.miss_slots = torch.empty_like(self.miss_tokens)
         self.descriptors = None
         self.enable_layer_prefetch = enable_layer_prefetch
+        # A single query already produces one count per request.
+        self.count_per_request = enable_plan_request_miss_counts and width > 1
         self.owner_transfer_aiv_blocks = owner_transfer_aiv_blocks
         self.draft_layer_id = draft_layer_id
         self.transfer_stable_prefix_lens = None
@@ -210,9 +213,13 @@ class SparseKVPlanLru:
         last, cache, lru, modes = (t[:rows] for t in self.state[layer_id])
         slots = torch.empty_like(ordered)
         tokens, destinations = self.miss_tokens[:rows], self.miss_slots[:rows]
-        counts = torch.empty_like(modes)
+        counts_by_request = self.miss_counts[:reqs]
+        counts = counts_by_request if self.count_per_request else torch.empty_like(modes)
+        # Put the Transfer launch's scalar input on the stream before Plan.
+        active_requests = ordered.new_full((1,), reqs) if self.count_per_request else None
         workspace = ordered.new_empty((rows * 1024,))
-        workspace[:rows].fill_(torch.iinfo(torch.int32).max)
+        if not self.count_per_request:
+            workspace[:rows].fill_(torch.iinfo(torch.int32).max)
         owners = torch.empty_like(modes)
         pages = ordered.new_empty((rows, self.capacity // self.block_size))
         torch.ops._C_ascend.npu_sparse_kv_plan(
@@ -237,25 +244,21 @@ class SparseKVPlanLru:
             self.max_token,
             self.block_size,
         )
-        if torch.compiler.is_compiling() or capturing:
-            rejected = (workspace[:rows].view(reqs, self.width) < 0).any(dim=1)
-            counts.view(reqs, self.width).masked_fill_(rejected[:, None], 0)
-            valid = valid & ~rejected[token_to_req.long().clamp(0, reqs - 1)]
-        else:
-            torch._assert_async((workspace[:rows] >= 0).all(), "SparseKvPlan rejected a request group")
         events = self.owner_transfer_events.get(layer_id)
-        if events is None:
-            self._restore_slots(slots, packed, rank, perm, valid)
-        # One packed descriptor prefix per request. Store the leader's KV at
-        # physical row request_index; SFA uses the same compact page numbering.
-        counts_by_request = self.miss_counts[:reqs]
-        torch.sum(counts.view(reqs, self.width), dim=1, dtype=torch.int32, out=counts_by_request)
+        if not self.count_per_request:
+            valid = self._check_plan_result(workspace, reqs, token_to_req, valid, capturing, counts)
+            if events is None:
+                self._restore_slots(slots, packed, rank, perm, valid)
+            torch.sum(counts.view(reqs, self.width), dim=1, dtype=torch.int32, out=counts_by_request)
+            active_requests = ordered.new_full((1,), reqs)
+        # One packed descriptor prefix per request. The grouped count output
+        # is zero for rejected requests, so Transfer can consume it directly.
         self.descriptors = (
             counts_by_request,
             tokens.view(reqs, -1),
             destinations.view(reqs, -1),
             self.requests[:reqs],
-            ordered.new_full((1,), reqs),
+            active_requests,
         )
         if self.enable_layer_prefetch:
             self.transfer_stable_prefix_lens = stable.view(reqs, self.width)
@@ -269,6 +272,9 @@ class SparseKVPlanLru:
         if layer_id != self.draft_layer_id and self.owner_transfer_aiv_blocks != DEFAULT_FULL_TRANSFER_AIV_BLOCKS:
             transfer_args["aiv_blocks"] = self.owner_transfer_aiv_blocks
         if events is None:
+            if self.count_per_request:
+                valid = self._check_plan_result(workspace, reqs, token_to_req, valid, capturing)
+                self._restore_slots(slots, packed, rank, perm, valid)
             self.transfer_reused_plan(**transfer_args)
         else:
             ready, done = events
@@ -280,8 +286,20 @@ class SparseKVPlanLru:
                 block_table.record_stream(self.owner_transfer_stream)
                 self.descriptors[4].record_stream(self.owner_transfer_stream)
                 done.record(self.owner_transfer_stream)
+            if self.count_per_request:
+                valid = self._check_plan_result(workspace, reqs, token_to_req, valid, capturing)
             self._restore_slots(slots, packed, rank, perm, valid)
             main_stream.wait_event(done)
+
+    def _check_plan_result(self, workspace, reqs, token_to_req, valid, capturing, row_counts=None):
+        status = workspace[:reqs * self.width]
+        if torch.compiler.is_compiling() or capturing:
+            rejected = (status.view(reqs, self.width) < 0).any(dim=1)
+            if row_counts is not None:
+                row_counts.view(reqs, self.width).masked_fill_(rejected[:, None], 0)
+            return valid & ~rejected[token_to_req.long().clamp(0, reqs - 1)]
+        torch._assert_async((status >= 0).all(), "SparseKvPlan rejected a request group")
+        return valid
 
     def _restore_slots(self, slots, packed, rank, permutation, valid):
         restored = torch.where(valid[:, None], slots[packed].gather(1, rank), -1)

@@ -38,7 +38,22 @@ struct PlanBuffers {
     uint32_t topk, capacity;
     int32_t maxToken, blockSize;
     int64_t maxRequests;
+    bool countPerRequest;
 };
+
+__simt_callee__ __aicore__ inline void PublishMissCount(
+    const PlanBuffers &buffers, int64_t first, uint32_t row, uint32_t rows, uint32_t misses)
+{
+    if (buffers.countPerRequest) {
+        if (row == 0U) {
+            asc_stcg(buffers.missCount + first / rows, static_cast<int32_t>(misses));
+        }
+        return;
+    }
+    const uint32_t offset = row * buffers.topk;
+    const uint32_t left = misses > offset ? misses - offset : 0U;
+    buffers.missCount[first + row] = static_cast<int32_t>(left < buffers.topk ? left : buffers.topk);
+}
 enum RowMode : int32_t {
     // Fixed by the caller for reload-all Decode. The kernel leaves this mode intact.
     kReloadAll = -2,
@@ -656,8 +671,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void CommitRange(__ubuf
         for (uint32_t p = thread; p < pages; p += kPlanThreads)
             buffers.residentBlockTable[rowIndex * pages + p] = static_cast<int32_t>(first * pages + p);
         if (thread == 0U) {
-            const int32_t left = static_cast<int32_t>(misses) - static_cast<int32_t>(r * kTopK);
-            buffers.missCount[rowIndex] = left <= 0 ? 0 : left < kTopK ? left : kTopK;
+            PublishMissCount(buffers, first, r, Rows, misses);
             buffers.residentRows[rowIndex] = first;
         }
         if (thread == 1U && !reloadAll)

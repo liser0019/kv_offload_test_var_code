@@ -1,6 +1,7 @@
 """Check the completed snapshot benchmark arms and compare token IDs and rates."""
 import argparse
 import json
+import os
 from pathlib import Path
 from statistics import median
 
@@ -19,7 +20,10 @@ def read_arm(root: Path, arm: str, repeats: int):
         for request in run["requests"]:
             key = (request["request_index"], request["snapshot"])
             tokens = request["token_ids"]
-            if tokens[:2] != request["reference_ids"]:
+            if tokens[:1] != request["reference_ids"][:1] or (
+                os.getenv("ALLOW_PREFILL_SECOND_TOKEN_MISMATCH") != "1"
+                and tokens[:2] != request["reference_ids"]
+            ):
                 raise ValueError(f"{arm} failed the Prefill handoff for {key}")
             if not request["first_token_from_prefill"]:
                 raise ValueError(f"{arm} did not hand off the first token")
@@ -27,6 +31,7 @@ def read_arm(root: Path, arm: str, repeats: int):
     if any(len(tokens) != len(runs) for tokens in recorded.values()):
         raise ValueError(f"{arm} ran different inputs across repeats")
     summary = {
+        "prefill_second_token_mismatches": [run["summary"].get("prefill_second_token_mismatches", []) for run in runs],
         "tps": [run["summary"]["total_output_tps"] for run in runs],
         "tpot_ms": [run["summary"]["mean_tpot_ms"] for run in runs],
         "repeat_first_difference": {

@@ -152,9 +152,12 @@ class SparseKvPlanTest(unittest.TestCase):
                     remaining = len(unique)
                     tokens[group].view(-1)[:remaining] = unique
                     destinations[group].view(-1)[:remaining] = torch.arange(remaining)
-                for lane in range(width):
-                    counts[start + lane] = min(remaining, rows.shape[1])
-                    remaining -= counts[start + lane].item()
+                if counts.numel() == len(ids):
+                    counts[request] = remaining
+                else:
+                    for lane in range(width):
+                        counts[start + lane] = min(remaining, rows.shape[1])
+                        remaining -= counts[start + lane].item()
 
         def transfer(
             counts,
@@ -186,10 +189,11 @@ class SparseKvPlanTest(unittest.TestCase):
             for width in (4, 8):
                 with self.subTest(width=width):
                     self.exercise("cpu", width)
-                    self.exercise("cpu", width, reuse_resident_kv=False)
+                    self.exercise("cpu", width, count_per_request=True)
+                    self.exercise("cpu", width, reuse_resident_kv=False, count_per_request=True)
 
     def exercise(self, device, width, *, optimized=False, owner_transfer_aiv_blocks=64,
-                 reuse_resident_kv=True, requests=2):
+                 reuse_resident_kv=True, requests=2, count_per_request=False):
         k = 2048
         block = 128
         index = torch.arange(k, dtype=torch.int32, device=device)
@@ -236,6 +240,7 @@ class SparseKvPlanTest(unittest.TestCase):
             current_slots=slots,
             device=device,
             enable_early_plan_transfer=optimized,
+            enable_plan_request_miss_counts=count_per_request,
             owner_transfer_aiv_blocks=owner_transfer_aiv_blocks,
             reuse_resident_kv=reuse_resident_kv,
         )
@@ -296,7 +301,59 @@ class SparseKvPlanTest(unittest.TestCase):
             with self.subTest(width=width):
                 self.exercise("npu", width)
                 self.exercise("npu", width, optimized=True)
+                self.exercise("npu", width, optimized=True, count_per_request=True)
         self.exercise("npu", 4, optimized=True, owner_transfer_aiv_blocks=32)
+
+    @unittest.skipUnless(os.getenv("SPARSE_KV_PLAN_NPU_TEST") == "1", "requires built vLLM Ascend extension on A5")
+    def test_device_request_counts_clear_on_rejection(self):
+        import torch_npu  # noqa: F401
+
+        from vllm_ascend.utils import bootstrap_custom_op_env
+
+        bootstrap_custom_op_env()
+        import vllm_ascend.vllm_ascend_C  # noqa: F401
+
+        def ints(values):
+            return torch.tensor(values, dtype=torch.int32, device="npu")
+
+        width, requests, topk, capacity, limit, block = 4, 2, 2048, 8192, 4096, 128
+        rows = requests * width
+        ordered = torch.arange(topk, dtype=torch.int32, device="npu").repeat(rows, 1)
+        mapping = ints([0] * width + [1] * width)
+        stable = ints([limit] * rows)
+        last = torch.full((rows,), -1, dtype=torch.long, device="npu")
+        cache = ordered.new_full((rows, capacity), -1)
+        lru = torch.arange(capacity, dtype=torch.int32, device="npu").repeat(rows, 1)
+        counts = ordered.new_full((requests,), -1)
+        status = ordered.new_empty((rows * topk // 2,))
+        modes = ordered.new_zeros(rows)
+        owners = ordered.new_empty(rows)
+        pages = ordered.new_empty((rows, capacity // block))
+        ids = torch.tensor([13, 27], dtype=torch.long, device="npu")
+
+        def plan(active):
+            counts.fill_(-999)
+            torch.ops._C_ascend.npu_sparse_kv_plan(
+                ids, ordered, stable, stable, mapping, ints([active]), last, cache, lru,
+                torch.empty_like(ordered), counts, torch.empty_like(ordered), torch.empty_like(ordered),
+                status, modes, owners, pages, capacity, limit, block,
+            )
+            return counts.tolist(), status[:rows].tolist()
+
+        self.assertEqual(plan(rows)[0], [topk, topk])
+        self.assertEqual(plan(rows)[0], [0, 0])
+        mapping[-1] = 0
+        ordered[:width].add_(topk)
+        values, flags = plan(rows)
+        self.assertEqual(values, [topk, 0])
+        self.assertGreaterEqual(flags[0], 0)
+        self.assertEqual(flags[width], -1)
+        values, flags = plan(rows - 1)
+        self.assertEqual(values, [0, 0])
+        self.assertEqual(flags[0], -1)
+        mapping[-1] = 1
+        self.assertEqual(plan(width)[0], [0, 0])
+        self.assertEqual(plan(rows)[0], [0, 0])
 
     @unittest.skipUnless(os.getenv("SPARSE_KV_PLAN_NPU_TEST") == "1", "requires built vLLM Ascend extension on A5")
     def test_device_reload_all(self):
@@ -309,7 +366,7 @@ class SparseKvPlanTest(unittest.TestCase):
 
         for width, requests in ((1, 2), (2, 2), (4, 2), (4, 20), (4, 40), (8, 2)):
             with self.subTest(width=width, requests=requests):
-                self.exercise("npu", width, optimized=True, reuse_resident_kv=False, requests=requests)
+                self.exercise("npu", width, optimized=True, reuse_resident_kv=False, requests=requests, count_per_request=True)
 
     @unittest.skipUnless(os.getenv("SPARSE_KV_PLAN_NPU_TEST") == "1", "requires built vLLM Ascend extension on A5")
     def test_device_partitioned_transfer(self):

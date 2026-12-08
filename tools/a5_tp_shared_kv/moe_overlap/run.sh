@@ -10,6 +10,12 @@ built=${ORDERED_BUILD_ROOT:-$run}
 model=${MODEL:-}
 ids=${INPUT_IDS:-}
 length=${INPUT_LENGTH:-8192}
+output_tokens=${OUTPUT_TOKENS:-256}
+max_model_len=${MAX_MODEL_LEN:-$((length + output_tokens + 128))}
+if (( output_tokens < 17 || max_model_len < length + output_tokens )); then
+    echo "Need at least 17 output tokens and MAX_MODEL_LEN >= INPUT_LENGTH + OUTPUT_TOKENS" >&2
+    exit 2
+fi
 batch=${GLOBAL_BATCH:-4}
 dp=${DECODE_DP:-2}
 local_batch=$(( (batch + dp - 1) / dp ))
@@ -19,19 +25,20 @@ peer=${PEER_DIR:-"$run/peer"}
 source_root=${SOURCE_DIR:-"$(cd -- "$run/../../.." && pwd)"}
 
 case "$stage" in
-    ours_serial) prefetch=false; reuse_resident=true ;;
-    ours_moe_overlap) prefetch=true; reuse_resident=true ;;
-    ours_serial_no_lru) prefetch=false; reuse_resident=false ;;
-    *) echo "Expected ours_serial, ours_moe_overlap or ours_serial_no_lru" >&2; exit 2 ;;
+    ours_serial) prefetch=false; serial=false; reuse=true ;;
+    ours_serial_no_lru) prefetch=false; serial=false; reuse=false ;;
+    ours_serial_split) prefetch=true; serial=true; reuse=true ;;
+    ours_moe_overlap) prefetch=true; serial=false; reuse=true ;;
+    *) echo "Expected ours_serial, ours_serial_no_lru, ours_serial_split or ours_moe_overlap" >&2; exit 2 ;;
 esac
 tp=1
 max_scheduled=$(( local_batch * 4 ))
 graph=$(python3 -S -c 'import json,sys; n=int(sys.argv[1]); print(json.dumps({"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[i*4 for i in range(1,n+1)]}))' "$local_batch")
-config=$(python3 -S - "$snapshots" "$prefetch" "$reuse_resident" "${HOST_GIB:-8}" <<'PY'
+config=$(python3 -S - "$snapshots" "$prefetch" "$serial" "$reuse" "${HOST_GIB:-8}" <<'PY'
 import json
 import sys
 
-path, prefetch, reuse_resident, host_gib = sys.argv[1:]
+path, prefetch, serial, reuse, host_gib = sys.argv[1:]
 print(json.dumps({
     "kv_connector": "PrefixSnapshotConnector",
     "kv_connector_module_path": "integration.prefix_snapshot",
@@ -54,8 +61,10 @@ print(json.dumps({
         "dram_size_per_dp_GB": int(host_gib),
         "use_fused_overlap": False,
         "enable_layer_prefetch": prefetch == "true",
-        "reuse_resident_kv": reuse_resident == "true",
+        "reuse_resident_kv": reuse == "true",
+        "serialize_layer_prefetch": serial == "true",
         "enable_early_plan_transfer": False,
+        "enable_plan_request_miss_counts": True,
         "enable_sorted_tail_transfer": False,
         "enable_ordered_plan_input": True,
         "enable_decode_metadata_reuse": True,
@@ -118,7 +127,7 @@ echo "stage=$stage devices=$ASCEND_RT_VISIBLE_DEVICES batch=$batch length=$lengt
 setsid vllm serve "$model" --host 127.0.0.1 --port "$port" --served-model-name glm-kv \
     --trust-remote-code --quantization ascend --seed 42 --generation-config vllm \
     --tensor-parallel-size "$tp" --data-parallel-size "$dp" --data-parallel-size-local "$dp" \
-    --block-size 128 --max-model-len "$((length+1024))" --gpu-memory-utilization "${GPU_UTIL:-0.72}" \
+    --block-size 128 --max-model-len "$max_model_len" --gpu-memory-utilization "${GPU_UTIL:-0.72}" \
     --no-enable-prefix-caching --max-num-seqs "$local_batch" --max-num-batched-tokens "$max_scheduled" \
     --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
     --kv-transfer-config "${configs[0]}" --additional-config "${configs[1]}" \
@@ -131,10 +140,13 @@ for ((i=0;i<240;i++)); do
 done
 curl -fsS --max-time 4 "http://127.0.0.1:$port/health" >/dev/null
 client=(python3 "$peer/deploy/snapshot_bench.py")
+if [[ ${ALLOW_PREFILL_SECOND_TOKEN_MISMATCH:-0} == 1 ]]; then
+    client=(python3 "$run/prefix_audit.py" "$peer/deploy/snapshot_bench.py")
+fi
 opts=("$ids" "$snapshots" --first "${FIRST_SAMPLE:-60}" --length "$length" --batch "$batch"
       --url "http://127.0.0.1:$port" --dp-size "$dp" --timeout 500 --prompt-pool-size "${PROMPT_POOL_SIZE:-2}")
 for round in warmup $(seq "${REPEATS:-3}"); do
-    "${client[@]}" decode "${opts[@]}" "$result/$stage.$round.json" --output-tokens "${OUTPUT_TOKENS:-256}"
+    "${client[@]}" decode "${opts[@]}" "$result/$stage.$round.json" --output-tokens "$output_tokens"
 done
 grep -E 'Replaying (aclgraph|merged draft ACLGraph)|SparseKVPlanLru|Captured cross-layer KV prefetch' \
     "$result/$stage.service.log" || true

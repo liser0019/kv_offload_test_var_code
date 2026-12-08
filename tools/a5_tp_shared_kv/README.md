@@ -130,12 +130,22 @@ SPARSE_KV_PLAN_NPU_TEST=1 python -m unittest tests.ut.ops.test_sparse_kv_plan
 
 ### Real KV snapshot A/B
 
-`moe_overlap/compare_moe_overlap.sh` runs `ours_serial` and `ours_moe_overlap`
-sequentially in one two-card lease. Both use TP1, DP2+EP2, global batch 4,
-MTP3, `FULL_DECODE_ONLY`, an 8,192-token prompt and 256 output tokens by
-default. Both enable ordered QLI and decode metadata reuse. Their only config
-difference is `enable_layer_prefetch`. Group-owner early transfer and the
-sorted-tail candidate are disabled in both arms.
+`moe_overlap/compare_moe_overlap.sh` compares `ours_serial_split` and
+`ours_moe_overlap` by default. Both issue the same HISTORY and TAIL kernels
+with the same core limits on the same MoE edges. The serial control issues
+HISTORY immediately before TAIL on the main stream. Pass `--full-transfer`
+to compare against the original `ours_serial` full-transfer pipeline.
+
+Both use TP1, DP2+EP2, global batch 4, MTP3, `FULL_DECODE_ONLY`, ordered QLI,
+decode metadata reuse, and direct Plan request counts. Group-owner transfer
+stays on the main stream in both modes. The default workload is an
+8,192-token prompt and 256 output tokens. For 200K/2,048 set
+`INPUT_LENGTH=204800 OUTPUT_TOKENS=2048` and use matching Prefill snapshots.
+The launcher reserves space for both input and output. For a known
+second-token difference against the Prefill reference, set
+`ALLOW_PREFILL_SECOND_TOKEN_MISMATCH=1` to keep timing and record the
+mismatch. The first-token handoff, output length and cross-arm token
+comparison remain required.
 
 Set `PD_RUNTIME_ROOT` to the runtime with `env/`, `vllm028/` and `mf_clean/`.
 Set `MODEL`, `INPUT_IDS` and `SNAPSHOT_DIR` to the matching checkpoint, token

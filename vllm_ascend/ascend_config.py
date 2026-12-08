@@ -1411,8 +1411,10 @@ class SparseKVOffloadConfig:
     topk: int = dataclasses.field(default=0, init=False)
     use_fused_overlap: bool = False
     enable_layer_prefetch: bool = False
+    serialize_layer_prefetch: bool = False
     layer_prefetch_aiv_blocks: int = 32
     enable_early_plan_transfer: bool = False
+    enable_plan_request_miss_counts: bool = False
     enable_sorted_tail_transfer: bool = False
     enable_ordered_plan_input: bool = False
     reuse_resident_kv: bool = True
@@ -1444,6 +1446,12 @@ class SparseKVOffloadConfig:
             not self.enabled or self.keep_device_kv_cache or self.use_fused_overlap
         ):
             raise ValueError("Reloading selected KV every step requires Decode-only standalone sparse KV offload")
+        if self.enable_plan_request_miss_counts and (
+            not self.enabled or self.keep_device_kv_cache or self.use_fused_overlap
+        ):
+            raise ValueError("Request-level Plan counts require Decode-only standalone sparse KV offload")
+        if self.serialize_layer_prefetch and not self.enable_layer_prefetch:
+            raise ValueError("Serialized HISTORY/TAIL copies require the layer-prefetch path")
         if self.enable_sorted_tail_transfer and not self.enable_layer_prefetch:
             raise ValueError("Sorted tail transfer requires cross-layer KV prefetch")
         return self

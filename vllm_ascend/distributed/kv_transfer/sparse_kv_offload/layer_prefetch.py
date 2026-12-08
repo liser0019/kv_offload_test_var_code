@@ -24,6 +24,7 @@ class KVTransferMode(IntEnum):
 class PrefetchCaptureStats:
     history_copies: int = 0
     serial_copies: int = 0
+    serial_partitioned_copies: int = 0
 
 
 _LAYER_NUMBER = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
@@ -69,16 +70,18 @@ class SparseKVLayerPrefetch:
         npu,
         device,
         aiv_blocks: int,
+        *,
+        serial: bool = False,
     ):
         self.successors = successors
         self.transfer = transfer
         self.npu = npu
         self.device = device
         self.aiv_blocks = aiv_blocks
-        self.stream = npu.Stream(device=device)
-        self.done_events = {target: npu.Event() for _, target in successors.values()}
+        self.stream = None if serial else npu.Stream(device=device)
+        self.done_events = {} if serial else {target: npu.Event() for _, target in successors.values()}
         self.pending: tuple[int, int, Tensor] | None = None
-        self.launched = False
+        self.matched_down = False
         self.capture_stats: PrefetchCaptureStats | None = None
 
     @contextmanager
@@ -96,32 +99,41 @@ class SparseKVLayerPrefetch:
             self.pending = (*edge, block_table)
 
     def before_down(self, layer_name: str, before_gmm2_event) -> None:
-        if self.pending is None or self.launched:
+        if self.pending is None or self.matched_down:
             return
         previous, target, block_table = self.pending
         if _layer_number(layer_name) != previous:
             return
 
-        with self.npu.stream(self.stream):
-            self.stream.wait_event(before_gmm2_event)
-            self.transfer(target, block_table, KVTransferMode.HISTORY, self.aiv_blocks)
-            self.done_events[target].record(self.stream)
-        self.launched = True
-        if self.capture_stats is not None:
-            self.capture_stats.history_copies += 1
+        # Observe the same MoE edges in both modes. The serial control defers
+        # the HISTORY copy until the target Attention consumes the edge.
+        if self.stream is not None:
+            with self.npu.stream(self.stream):
+                self.stream.wait_event(before_gmm2_event)
+                self.transfer(target, block_table, KVTransferMode.HISTORY, self.aiv_blocks)
+                self.done_events[target].record(self.stream)
+            if self.capture_stats is not None:
+                self.capture_stats.history_copies += 1
+        self.matched_down = True
 
     def consume(self, layer_id: int, reuse_plan: bool) -> bool:
         """Join a scheduled copy before reading its slots or replacing its Plan."""
         pending, self.pending = self.pending, None
-        launched, self.launched = self.launched, False
+        matched_down, self.matched_down = self.matched_down, False
         if pending is None:
             return False
-        _, target, _ = pending
-        if not launched:
+        _, target, block_table = pending
+        if not matched_down:
             if self.capture_stats is not None and target == layer_id and reuse_plan:
                 self.capture_stats.serial_copies += 1
             return False
-        self.npu.current_stream(self.device).wait_event(self.done_events[target])
+        # Join any scheduled copy before rejecting a mismatched consumer.
+        if self.stream is not None:
+            self.npu.current_stream(self.device).wait_event(self.done_events[target])
         if target != layer_id or not reuse_plan:
             raise RuntimeError("Cross-layer KV prefetch reached a different IndexShare consumer")
+        if self.stream is None:
+            self.transfer(target, block_table, KVTransferMode.HISTORY, self.aiv_blocks)
+            if self.capture_stats is not None:
+                self.capture_stats.serial_partitioned_copies += 1
         return True

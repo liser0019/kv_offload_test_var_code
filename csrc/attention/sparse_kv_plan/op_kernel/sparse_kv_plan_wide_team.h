@@ -409,9 +409,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void CommitRange(__ubuf
                 b.residentBlockTable[(first + r) * pages + page] = static_cast<int32_t>(first * pages + page);
             }
             if (thread == 0U) {
-                const uint32_t published = r * kWideTopK;
-                b.missCount[first + r] =
-                    misses <= published ? 0U : (misses - published < kWideTopK ? misses - published : kWideTopK);
+                PublishMissCount(b, first, r, rows, misses);
                 b.residentRows[first + r] = first;
             }
             if (thread == 1U && !reloadAll) {

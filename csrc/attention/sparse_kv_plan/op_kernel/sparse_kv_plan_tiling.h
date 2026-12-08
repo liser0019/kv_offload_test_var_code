@@ -37,8 +37,10 @@ struct SparseKvPlanTiling {
     int64_t maxRequests;
     int32_t blockSize;
     uint32_t localMemoryBytes;
+    uint32_t countPerRequest;
+    uint32_t reserved;
 };
-static_assert(sizeof(SparseKvPlanTiling) == 48, "Sparse KV Plan tiling layout");
+static_assert(sizeof(SparseKvPlanTiling) == 56, "Sparse KV Plan tiling layout");
 namespace sparse_kv_plan_config {
 
 inline bool MakeJointTiling(int64_t maxRequests, int64_t maxRows, int64_t capacity, int64_t maxToken, int32_t blockSize,
@@ -92,7 +94,7 @@ inline bool MakeJointTiling(int64_t maxRequests, int64_t maxRows, int64_t capaci
     constexpr uint64_t ubAlignment = 32U;
     const uint32_t dynamicUb =
         static_cast<uint32_t>((scratchWords * sizeof(int32_t) + ubAlignment - 1U) & ~(ubAlignment - 1U));
-    tiling = {maxRows, topK, capacity, maxToken, maxRequests, blockSize, dynamicUb};
+    tiling = {maxRows, topK, capacity, maxToken, maxRequests, blockSize, dynamicUb, 0U, 0U};
     // The public workspace tensor retains its shape and per-row error flags.
     workspaceInt32 = static_cast<uint64_t>(maxRows) * topK / 2U;
     return true;

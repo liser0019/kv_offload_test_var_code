@@ -394,6 +394,7 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
             use_fused_overlap=False,
             enable_layer_prefetch=False,
             enable_early_plan_transfer=False,
+            enable_plan_request_miss_counts=False,
             enable_ordered_plan_input=False,
             reuse_resident_kv=True,
             enable_decode_metadata_reuse=False,

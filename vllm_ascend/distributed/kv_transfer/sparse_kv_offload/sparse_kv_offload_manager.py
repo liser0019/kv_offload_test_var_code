@@ -650,6 +650,7 @@ class SparseKVOffloadManager:
         if (
             sparse_kv_offload_config.enable_layer_prefetch
             or sparse_kv_offload_config.enable_early_plan_transfer
+            or sparse_kv_offload_config.enable_plan_request_miss_counts
             or sparse_kv_offload_config.enable_ordered_plan_input
             or not sparse_kv_offload_config.reuse_resident_kv
             or sparse_kv_offload_config.plan_owner_transfer_aiv_blocks != 64
@@ -954,6 +955,7 @@ class SparseKVOffloadManager:
                 "max_requests": min(self.max_num_reqs, self.max_num_topk_rows),
                 "enable_layer_prefetch": self.sparse_kv_offload_config.enable_layer_prefetch,
                 "enable_early_plan_transfer": self.sparse_kv_offload_config.enable_early_plan_transfer,
+                "enable_plan_request_miss_counts": self.sparse_kv_offload_config.enable_plan_request_miss_counts,
                 "owner_transfer_aiv_blocks": self.sparse_kv_offload_config.plan_owner_transfer_aiv_blocks,
                 "draft_layer_id": self.mtp_layer_id,
                 "reuse_resident_kv": self.sparse_kv_offload_config.reuse_resident_kv,
@@ -992,8 +994,12 @@ class SparseKVOffloadManager:
                 self._npu_runtime,
                 device,
                 self.sparse_kv_offload_config.layer_prefetch_aiv_blocks,
+                serial=self.sparse_kv_offload_config.serialize_layer_prefetch,
             )
-            logger.info("Sparse KV cross-layer prefetch enabled for %d IndexShare edges.", len(successors))
+            logger.info(
+                "Sparse KV history/tail copies enabled for %d IndexShare edges (serial=%s).",
+                len(successors), self.sparse_kv_offload_config.serialize_layer_prefetch,
+            )
         self._onload_topk_kv_impl = self._onload_topk_kv_simt
         logger.info_once("Sparse KV offload uses %s on Atlas A5.", backend.__name__)
 
@@ -2098,11 +2104,13 @@ def log_sparse_kv_layer_prefetch_capture(batch_descriptor, moe_comm_type):
     with prefetch.collect_capture_stats() as stats:
         yield
     logger.info(
-        "Captured cross-layer KV prefetch: batch=%s, moe=%s, history_copies=%d, serial_shared_copies=%d.",
+        "Captured cross-layer KV prefetch: batch=%s, moe=%s, history_copies=%d, "
+        "serial_shared_copies=%d, serial_partitioned_copies=%d.",
         batch_descriptor,
         getattr(moe_comm_type, "name", moe_comm_type),
         stats.history_copies,
         stats.serial_copies,
+        stats.serial_partitioned_copies,
     )
-    if stats.serial_copies and not stats.history_copies:
+    if prefetch.stream is not None and stats.serial_copies and not stats.history_copies:
         logger.warning("No cross-layer KV prefetch was captured. Check the selected MoE path and GMM2 layer binding.")
