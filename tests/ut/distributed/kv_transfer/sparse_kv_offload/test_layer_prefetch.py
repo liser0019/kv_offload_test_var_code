@@ -55,6 +55,22 @@ class LayerPrefetchTest(unittest.TestCase):
         self.prefetch.stream.wait_event.assert_called_once_with(self.before_gmm2_event)
         self.assertEqual(log, ["side waits", "copy", "done", "main waits"])
 
+    def test_matched_serial_defers_history_to_attention_and_never_uses_a_side_stream(self):
+        self.npu.reset_mock()
+        control = prefetch.SparseKVLayerPrefetch(self.successors, self.transfer, self.npu, "npu:0", 32, serial=True)
+        with control.collect_capture_stats() as stats:
+            control.stage(0, self.pages)
+            control.before_down("model.layers.0.mlp.experts", self.before_gmm2_event)
+            self.transfer.assert_not_called()
+            self.assertTrue(control.consume(2, reuse_plan=True))
+            self.transfer.assert_called_once_with(2, self.pages, prefetch.KVTransferMode.HISTORY, 32)
+            control.stage(2, self.pages)
+            self.assertFalse(control.consume(1, reuse_plan=True))
+        self.npu.Stream.assert_not_called()
+        self.npu.Event.assert_not_called()
+        self.npu.current_stream.assert_not_called()
+        self.assertEqual((stats.history_copies, stats.serial_partitioned_copies, stats.serial_copies), (0, 1, 1))
+
     def test_without_down_uses_serial_load_and_can_stage_the_next_edge(self):
         self.prefetch.stage(0, self.pages)
         self.assertFalse(self.prefetch.consume(2, reuse_plan=True))
