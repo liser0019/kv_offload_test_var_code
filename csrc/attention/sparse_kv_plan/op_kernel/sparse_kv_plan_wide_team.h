@@ -47,6 +47,16 @@ enum SummaryWord : uint32_t {
     Bad
 };
 
+// The four AIVs share a token range split. For contexts up to 512 Ki tokens,
+// the active bitmap and UID directory leave two 16 KiB gaps after the merge.
+constexpr uint32_t kLruStageHalf = 4096U;
+constexpr uint32_t kLruStageFirst = kBitmap + kLruStageHalf;
+constexpr uint32_t kLruStageSecond = kOwner - kLruStageHalf;
+constexpr uint32_t kLruStageTokenLimit = kMaxShards * kLruStageHalf * kTokensPerBitmapWord;
+static_assert(kLruStageFirst + kLruStageHalf == kBitmap + kLongContextLimit / 128U);
+static_assert(kBitmap + kLongContextLimit / 128U + kLruStageHalf / 2U <= kLruStageSecond);
+static_assert(kLruStageFirst % 8U == 0U && kLruStageSecond % 8U == 0U);
+
 constexpr uint32_t kResidentTile = kWideCapacity / 2U;
 constexpr uint32_t kResidentTileStorage = kBitmap + kLongContextLimit / 128U * 3U / 2U;
 static_assert(kResidentTileStorage + 2U * kResidentTile <= kPhysical);
@@ -94,7 +104,7 @@ __aicore__ inline void PrefetchResidentTiles(AscendC::TPipe &pipe, AscendC::Loca
     AscendC::PipeBarrier<PIPE_V>();
 }
 
-template <bool merged = false, bool staged = false, bool residentPrepared = false>
+template <bool merged = false, bool staged = false, bool residentPrepared = false, bool lruStaged = false>
 __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void IndexRange(__ubuf__ int32_t *scan, PlanBuffers b,
                                                                          int64_t first, uint32_t rows, uint32_t low,
                                                                          uint32_t high, bool reset, int32_t stable)
@@ -182,7 +192,13 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void IndexRange(__ubuf_
     const auto *lru = b.lruSlots + first * b.capacity;
     auto *hits = reinterpret_cast<__ubuf__ uint32_t *>(summary + kHeader);
     for (uint32_t order = thread; order < b.capacity; order += kPlanThreads) {
-        const uint32_t slot = static_cast<uint32_t>(lru[order]);
+        uint32_t slot;
+        if constexpr (lruStaged) {
+            const uint32_t base = order < kLruStageHalf ? kLruStageFirst : kLruStageSecond - kLruStageHalf;
+            slot = static_cast<uint32_t>(scan[base + order]);
+        } else {
+            slot = static_cast<uint32_t>(lru[order]);
+        }
         const bool valid = slot < b.capacity;
         uint32_t flag = 0U;
         if constexpr (staged) {
@@ -996,7 +1012,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void Pack(__ubuf__ int3
 }
 
 __aicore__ inline void MergeRange(AscendC::TPipe &pipe, AscendC::LocalTensor<int32_t> local, const PlanBuffers &b,
-                                  int64_t first, uint32_t rows, uint32_t low, uint32_t high, bool reset)
+                                  int64_t first, uint32_t rows, uint32_t low, uint32_t high, bool reset,
+                                  bool stageLru)
 {
     auto *scan = reinterpret_cast<__ubuf__ int32_t *>(local.GetPhyAddr());
     auto *ctrl = scan + kScanStorageWords;
@@ -1031,6 +1048,12 @@ __aicore__ inline void MergeRange(AscendC::TPipe &pipe, AscendC::LocalTensor<int
         AscendC::GlobalTensor<int32_t> resident;
         resident.SetGlobalBuffer(b.slotToToken + first * b.capacity, b.capacity);
         AscendC::DataCopy(local[kOwner], resident, b.capacity);
+        if (stageLru) {
+            AscendC::GlobalTensor<int32_t> lru;
+            lru.SetGlobalBuffer(b.lruSlots + first * b.capacity, b.capacity);
+            AscendC::DataCopy(local[kLruStageFirst], lru, kLruStageHalf);
+            AscendC::DataCopy(local[kLruStageSecond], lru[kLruStageHalf], kLruStageHalf);
+        }
         residentReady = pipe.AllocEventID<AscendC::HardEvent::MTE2_V>();
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(residentReady);
     }
@@ -1038,7 +1061,7 @@ __aicore__ inline void MergeRange(AscendC::TPipe &pipe, AscendC::LocalTensor<int
         if (reset) {
             asc_vf_call<cold_merge::MarkSorted>(dim3(kPlanThreads), scan, scan + kOutput, count);
         } else {
-            asc_vf_call<hot_merge::MarkSorted<>>(dim3(kPlanThreads), scan, scan + kOutput, count, low);
+            asc_vf_call<hot_merge::MarkSorted<kParallelWordMask>>(dim3(kPlanThreads), scan, scan + kOutput, count, low);
         }
         WaitForVector(pipe);
     }
@@ -1094,9 +1117,14 @@ __aicore__ inline int32_t Run(AscendC::TPipe &pipe, AscendC::LocalTensor<int32_t
     const uint32_t low = shard * step < maxToken ? shard * step : maxToken;
     const uint32_t high = low + step < maxToken ? low + step : maxToken;
     if (rows <= 4U) {
-        narrow_merge::MergeRange(pipe, local, b, first, rows, low, high, reset);
+        const bool stageLru = !reset && rows == 4U && shards == kMaxShards &&
+                              b.capacity == 2U * kLruStageHalf && maxToken <= kLruStageTokenLimit;
+        narrow_merge::MergeRange(pipe, local, b, first, rows, low, high, reset, stageLru);
         if (reset) {
             asc_vf_call<cold_merge::PublishColdSummary>(dim3(kPlanThreads), scan);
+        } else if (stageLru) {
+            asc_vf_call<IndexRange<true, true, false, true>>(dim3(kPlanThreads), scan, b, first, rows, low, high,
+                                                             false, stable < 0 ? 0 : stable);
         } else {
             asc_vf_call<IndexRange<true, true>>(dim3(kPlanThreads), scan, b, first, rows, low, high, false,
                                                 stable < 0 ? 0 : stable);
