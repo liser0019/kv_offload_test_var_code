@@ -365,15 +365,25 @@ def test_fused_overlap_common_inputs_are_reused_only_within_one_forward():
 
 def test_joint_decode_rows_reuse_is_scoped_to_one_forward_and_layout():
     impl = AscendSFAKVOffloadImpl.__new__(AscendSFAKVOffloadImpl)
-    manager = SimpleNamespace(resident_block_table_npu=torch.tensor([[0, 1], [2, 3]], dtype=torch.int32))
+    manager = SimpleNamespace(
+        resident_block_table_npu=torch.tensor([[0, 1], [2, 3]], dtype=torch.int32),
+        simt_lru=SimpleNamespace(width=2),
+    )
     request_rows = torch.tensor([0, 0, 1], dtype=torch.int32)
     query_ends = torch.tensor([2, 3], dtype=torch.int32)
     kv_lens = torch.tensor([9, 12], dtype=torch.int32)
-    metadata = SimpleNamespace(cum_query_lens=query_ends, seq_lens=kv_lens)
-    with patch("vllm_ascend.attention.sfa_kv_offload.get_forward_context", return_value=SimpleNamespace()) as context:
+    metadata = SimpleNamespace(
+        cum_query_lens=query_ends, seq_lens=kv_lens,
+        req_ids_tensor=torch.tensor([17, 29]),
+        block_table=torch.tensor([[10, -1], [20, 21]], dtype=torch.int32),
+    )
+    with (
+        patch("vllm_ascend.attention.sfa_kv_offload.get_forward_context", return_value=SimpleNamespace()) as context,
+        patch.object(impl, "_in_graph_runtime", return_value=False),
+    ):
         first = impl._get_joint_decode_rows(manager, metadata, request_rows, query_ends, kv_lens, 2)
         assert impl._get_joint_decode_rows(manager, metadata, request_rows, query_ends, kv_lens, 2) is first
-        other_metadata = SimpleNamespace(cum_query_lens=query_ends, seq_lens=kv_lens)
+        other_metadata = SimpleNamespace(**vars(metadata))
         assert impl._get_joint_decode_rows(manager, other_metadata, request_rows, query_ends, kv_lens, 2) is not first
         kv_lens.add_(1)
         context.return_value = SimpleNamespace()
@@ -383,6 +393,13 @@ def test_joint_decode_rows_reuse_is_scoped_to_one_forward_and_layout():
     torch.testing.assert_close(first.seq_lens, torch.tensor([8, 9, 12], dtype=torch.int32))
     torch.testing.assert_close(first.resident_block_table, torch.tensor([[0, 1], [0, 1], [2, 3]], dtype=torch.int32))
     torch.testing.assert_close(next_step.seq_lens, first.seq_lens + 1)
+    torch.testing.assert_close(first.stable_prefix_lens, torch.tensor([7, 7, 11], dtype=torch.int32))
+    torch.testing.assert_close(next_step.stable_prefix_lens, first.stable_prefix_lens + 1)
+    torch.testing.assert_close(first.plan_row_layout.live, torch.tensor([True, True, True, False]))
+    torch.testing.assert_close(first.plan_row_layout.packed_row, torch.tensor([0, 1, 2]))
+    torch.testing.assert_close(
+        first.plan_row_layout.row_pages, torch.tensor([[10, -1], [10, -1], [20, 21]], dtype=torch.int32)
+    )
 
 
 def test_resident_views_slices_request_rows_separately_from_token_rows():

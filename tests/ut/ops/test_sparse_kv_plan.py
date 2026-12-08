@@ -87,6 +87,19 @@ class SparseKvPlanTest(unittest.TestCase):
         fast_restored = torch.where(valid[:, None], fast[0][packed].gather(1, fast[4]), -1)
         torch.testing.assert_close(fast_restored, restored)
 
+        row_layout = plan_module.prepare_plan_row_layout(
+            indices.shape[0], indices.device, args[1], args[2], args[3], args[6], args[7]
+        )
+        for ordered_topk in (False, True):
+            for layer_topk in (indices, (indices + 1).masked_fill(indices < 0, -1)):
+                layer_args = (layer_topk, *args[1:])
+                direct = plan_module.prepare_joint_rows(*layer_args, ordered_topk=ordered_topk)
+                reused = plan_module.prepare_joint_rows(
+                    *layer_args, ordered_topk=ordered_topk, row_layout=row_layout
+                )
+                for actual, expected in zip(reused, direct):
+                    torch.testing.assert_close(actual, expected)
+
     def test_capture_masks_mismatched_query_mapping_without_host_assert(self):
         for compiling, capturing in ((False, True), (True, False)):
             with (
@@ -138,6 +151,7 @@ class SparseKvPlanTest(unittest.TestCase):
             block,
         ):
             width = ordered.size(0) // len(ids)
+            workspace[: ordered.size(0)].zero_()
             for request, identity in enumerate(ids):
                 start = request * width
                 group = slice(start, start + width)

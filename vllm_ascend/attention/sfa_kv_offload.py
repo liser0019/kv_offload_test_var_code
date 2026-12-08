@@ -52,6 +52,10 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     FSA_SELECTION_MEMBERSHIP_CONTROL_OFFSET_INT16_CNT,
     get_sparse_kv_offload_manager,
 )
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_plan import (
+    PlanRowLayout,
+    prepare_plan_row_layout,
+)
 from vllm_ascend.utils import enable_dsa_cp
 
 M = TypeVar("M", bound=AscendSFAMetadata)
@@ -72,6 +76,8 @@ class _JointDecodeRows(NamedTuple):
     seq_lens: torch.Tensor
     query_lens: torch.Tensor
     resident_block_table: torch.Tensor
+    stable_prefix_lens: torch.Tensor
+    plan_row_layout: PlanRowLayout
 
 
 def _fsa_selection_status_stride(topk: int) -> int:
@@ -356,7 +362,20 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             token_to_req.numel(),
         )
         resident_block_table = manager.resident_block_table_npu[:num_decodes].index_select(0, row_to_req)
-        cached = _JointDecodeRows(row_to_req, seq_lens, query_lens, resident_block_table)
+        stable_prefix_lens = (actual_seq_lengths_key[:num_decodes] - query_lens).clamp_min_(0)
+        stable_prefix_lens = stable_prefix_lens.index_select(0, row_to_req)
+        plan_row_layout = prepare_plan_row_layout(
+            token_to_req.numel(),
+            token_to_req.device,
+            attn_metadata.req_ids_tensor[:num_decodes],
+            token_to_req,
+            actual_seq_lengths_query[:num_decodes],
+            attn_metadata.block_table[:num_decodes],
+            manager.simt_lru.width,
+            capturing=self._in_graph_runtime() or getattr(manager, "a5_graph_execution", False),
+        )
+        cached = _JointDecodeRows(row_to_req, seq_lens, query_lens, resident_block_table,
+                                  stable_prefix_lens, plan_row_layout)
         cache[key] = cached
         return cached
 
@@ -1167,7 +1186,9 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             cached_rows = self._get_joint_decode_rows(
                 manager, attn_metadata, token_to_req, actual_seq_lengths_query, actual_seq_lengths_key, num_decodes
             )
-            row_to_req, decode_seq_lens, decode_query_lens, _ = cached_rows
+            row_to_req, decode_seq_lens, decode_query_lens = (
+                cached_rows.row_to_req, cached_rows.seq_lens, cached_rows.query_lens,
+            )
         else:
             row_to_req = token_to_req.to(dtype=torch.int64)
             decode_seq_lens, decode_query_lens = self._compute_decode_token_lengths(
@@ -1182,6 +1203,8 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         run_lru_plan = not self.skip_topk or (manager.uses_simt_lru and not reuse_simt_plan)
         if not run_lru_plan:
             decode_stable_prefix_lens = decode_seq_lens
+        elif cached_rows is not None:
+            decode_stable_prefix_lens = cached_rows.stable_prefix_lens
         else:
             # Only the query span can be rewritten by the next MTP step.
             stable_prefix_lens = (actual_seq_lengths_key[:num_decodes] - decode_query_lens).clamp_min_(0)
@@ -1243,6 +1266,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             skip_topk=self.skip_topk,
             query_ends=decode_cum_query_lens,
             **({"ordered_topk": True} if ordered_topk else {}),
+            **({"plan_row_layout": cached_rows.plan_row_layout} if run_lru_plan and cached_rows is not None else {}),
         )
         if cached_rows is not None:
             resident_block_table = cached_rows.resident_block_table

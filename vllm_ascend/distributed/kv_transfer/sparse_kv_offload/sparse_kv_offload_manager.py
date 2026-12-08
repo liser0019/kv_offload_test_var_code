@@ -30,6 +30,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.layer_prefetch import
     shared_layer_successors,
 )
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_plan import (
+    PlanRowLayout,
     SparseKVPlanLru,
     supports_sparse_kv_plan,
 )
@@ -1512,6 +1513,7 @@ class SparseKVOffloadManager:
         skip_topk: bool = False,
         query_ends: torch.Tensor | None = None,
         ordered_topk: bool = False,
+        plan_row_layout: PlanRowLayout | None = None,
     ):
         result = self._onload_topk_kv_impl(
             layer_name,
@@ -1528,6 +1530,7 @@ class SparseKVOffloadManager:
             skip_topk,
             **({"query_ends": query_ends} if self.uses_sparse_kv_plan else {}),
             **({"ordered_topk": True} if self.uses_sparse_kv_plan and ordered_topk else {}),
+            **({"plan_row_layout": plan_row_layout} if plan_row_layout is not None else {}),
         )
         if (
             self.a5_tp_shared_host_pool
@@ -1571,6 +1574,7 @@ class SparseKVOffloadManager:
         skip_topk: bool = False,
         query_ends: torch.Tensor | None = None,
         ordered_topk: bool = False,
+        plan_row_layout: PlanRowLayout | None = None,
     ) -> None:
         del num_reqs, current_slots_npu
         layer_id = self._get_offload_layer_id(layer_name)
@@ -1609,6 +1613,7 @@ class SparseKVOffloadManager:
                         "query_ends": query_ends,
                         "capturing": capturing or getattr(self, "a5_graph_execution", False),
                         "ordered_topk": ordered_topk and layer_id != self.mtp_layer_id,
+                        "row_layout": plan_row_layout,
                     }
                     if self.uses_sparse_kv_plan
                     else {}
