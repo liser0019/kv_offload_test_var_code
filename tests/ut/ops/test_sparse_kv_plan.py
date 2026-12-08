@@ -138,6 +138,7 @@ class SparseKvPlanTest(unittest.TestCase):
             block,
         ):
             width = ordered.size(0) // len(ids)
+            workspace[:ordered.size(0)].fill_(torch.iinfo(torch.int32).max)
             for request, identity in enumerate(ids):
                 start = request * width
                 group = slice(start, start + width)
