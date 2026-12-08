@@ -650,6 +650,7 @@ class SparseKVOffloadManager:
         if (
             sparse_kv_offload_config.enable_layer_prefetch
             or sparse_kv_offload_config.enable_early_plan_transfer
+            or sparse_kv_offload_config.enable_plan_request_miss_counts
             or sparse_kv_offload_config.enable_ordered_plan_input
             or sparse_kv_offload_config.plan_owner_transfer_aiv_blocks != 64
         ) and not self.uses_sparse_kv_plan:
@@ -953,6 +954,7 @@ class SparseKVOffloadManager:
                 "max_requests": min(self.max_num_reqs, self.max_num_topk_rows),
                 "enable_layer_prefetch": self.sparse_kv_offload_config.enable_layer_prefetch,
                 "enable_early_plan_transfer": self.sparse_kv_offload_config.enable_early_plan_transfer,
+                "enable_plan_request_miss_counts": self.sparse_kv_offload_config.enable_plan_request_miss_counts,
                 "owner_transfer_aiv_blocks": self.sparse_kv_offload_config.plan_owner_transfer_aiv_blocks,
                 "draft_layer_id": self.mtp_layer_id,
             }

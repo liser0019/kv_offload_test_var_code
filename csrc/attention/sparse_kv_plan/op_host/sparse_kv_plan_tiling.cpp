@@ -47,12 +47,18 @@ ge::graphStatus PlanTiling(gert::TilingContext *context)
     const auto rows = topkShape.GetDim(0);
     const gert::Shape rowShape{rows};
     const gert::Shape cacheShape{rows, *capacity};
+    const auto *missCount = context->GetOutputShape(4);
+    // The original [rows] output partitions counts across query rows. A [requests]
+    // output carries the full descriptor count for each group.
+    const bool countPerRequest = rows != tiling->maxRequests && MatchesShape(missCount, requestShape);
+    tiling->countPerRequest = countPerRequest ? 1U : 0U;
+    const auto &countShape = countPerRequest ? requestShape : rowShape;
     const std::array<gert::Shape, 6> inputs{requestShape, topkShape, rowShape, rowShape, rowShape, gert::Shape{1}};
     const std::array<gert::Shape, 11> outputs{rowShape,
                                               cacheShape,
                                               cacheShape,
                                               topkShape,
-                                              rowShape,
+                                              countShape,
                                               topkShape,
                                               topkShape,
                                               gert::Shape{static_cast<int64_t>(workspaceWords)},
