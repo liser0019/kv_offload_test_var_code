@@ -193,6 +193,29 @@ class SparseKvPlanTest(unittest.TestCase):
                     self.exercise("cpu", width, count_per_request=True)
                     self.exercise("cpu", width, reuse_resident_kv=False, count_per_request=True)
 
+    def test_reload_all_startup_probe_detects_a_legacy_kernel(self):
+        planner = plan_module.SparseKVPlanLru(
+            width=4, max_requests=1, topk=2048, capacity=8192, max_token=4096, block_size=128,
+            host_num_blocks=32, token_size_bytes_k=2, token_size_bytes_v=2,
+            host_k_bases=[1], host_v_bases=[2], current_slots=torch.empty(4, 2048, dtype=torch.int32),
+            device="cpu", reuse_resident_kv=False, enable_plan_request_miss_counts=True,
+        )
+
+        def publish(*args):
+            args[10].fill_(1)  # Request-level count
+            args[13][:4].fill_(torch.iinfo(torch.int32).max)
+
+        def legacy(*args):
+            publish(*args)
+            args[14][0] = 1  # Legacy reset publishes a shared-leader mode.
+
+        with patch.object(torch.ops._C_ascend, "npu_sparse_kv_plan", side_effect=publish, create=True) as compatible:
+            planner.verify_reload_all_kernel("cpu")
+            self.assertEqual(compatible.call_count, 2)
+        with patch.object(torch.ops._C_ascend, "npu_sparse_kv_plan", side_effect=legacy, create=True):
+            with self.assertRaisesRegex(RuntimeError, "does not support reload-all"):
+                planner.verify_reload_all_kernel("cpu")
+
     def exercise(self, device, width, *, optimized=False, owner_transfer_aiv_blocks=64,
                  reuse_resident_kv=True, requests=2, count_per_request=False):
         k = 2048
