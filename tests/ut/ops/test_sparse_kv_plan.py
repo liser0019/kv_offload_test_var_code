@@ -261,6 +261,10 @@ class SparseKvPlanTest(unittest.TestCase):
             observed = buf.view(torch.int16)[rows.long()[:, None], slots.long(), 0, 0].cpu().int()
             torch.testing.assert_close(observed, (top + rows[:, None] * context + delta).short().cpu().int())
 
+        if not reuse_resident_kv:
+            self.assertIs(planner.state[0], planner.state[1])
+            if device != "cpu":
+                planner.verify_reload_all_kernel(device)
         original_state = [tensor.clone() for tensor in planner.state[0]]
         expected_misses = [cold_misses] + [2048] * (requests - 1)
         planner.plan_and_transfer(**kw, resident_k=buffers[0], resident_v=buffers[1])

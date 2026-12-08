@@ -148,15 +148,17 @@ class SparseKVPlanLru:
         rows = max_requests * width
         self.state = []
         self.host_bases = []
-        row_mode = 0 if reuse_resident_kv else _RELOAD_ALL_ROW_MODE
+        # The ABI still requires the full cache and LRU shapes. Reload-all
+        # leaves both buffers untouched, so every layer can share one pair.
+        reload_state = None if reuse_resident_kv else self._make_reload_state(rows, device)
         for k_base, v_base in zip(host_k_bases, host_v_bases):
             self.host_bases.append(torch.tensor([k_base, v_base], dtype=torch.int64, device=device))
             self.state.append(
-                (
+                reload_state if reload_state is not None else (
                     torch.full((rows,), -1, dtype=torch.long, device=device),
                     torch.full((rows, capacity), -1, dtype=torch.int32, device=device),
                     torch.arange(capacity, dtype=torch.int32, device=device).repeat(rows, 1),
-                    torch.full((rows,), row_mode, dtype=torch.int32, device=device),
+                    torch.zeros((rows,), dtype=torch.int32, device=device),
                 )
             )
         # All layers share descriptor buffers. A layer reusing the Indexer consumes
@@ -176,6 +178,45 @@ class SparseKVPlanLru:
             layer: (torch.npu.Event(), torch.npu.Event())
             for layer in range(len(self.state)) if layer != draft_layer_id
         } if enable_early_plan_transfer else {}
+
+    def _make_reload_state(self, rows, device):
+        return (
+            torch.full((rows,), -1, dtype=torch.long, device=device),
+            torch.empty((rows, self.capacity), dtype=torch.int32, device=device),
+            torch.empty((rows, self.capacity), dtype=torch.int32, device=device),
+            torch.full((rows,), _RELOAD_ALL_ROW_MODE, dtype=torch.int32, device=device),
+        )
+
+    def verify_reload_all_kernel(self, device):
+        """Reject older installed kernels before allocating a Decode graph."""
+        rows = self.width
+        last, cache, lru, modes = self._make_reload_state(rows, device)
+        topk = torch.full((rows, self.topk), -1, dtype=torch.int32, device=device)
+        topk[:, 0] = 0
+        limits = topk.new_ones(rows)
+        slots, tokens, destinations = (torch.empty_like(topk) for _ in range(3))
+        counts = topk.new_empty((1 if self.count_per_request else rows,))
+        workspace = topk.new_empty((rows * self.topk // 2,))
+        resident_rows = topk.new_empty(rows)
+        pages = topk.new_empty((rows, self.capacity // self.block_size))
+        request = last.new_full((1,), 1)
+        mapping = topk.new_zeros(rows)
+        active = topk.new_full((1,), rows)
+        for _ in range(2):
+            counts.fill_(-1)
+            torch.ops._C_ascend.npu_sparse_kv_plan(
+                request, topk, limits, limits, mapping, active, last, cache, lru, slots, counts,
+                tokens, destinations, workspace, modes, resident_rows, pages, self.capacity,
+                self.max_token, self.block_size,
+            )
+            expected = [1] if self.count_per_request else [1] + [0] * (rows - 1)
+            if (
+                counts.tolist() != expected
+                or modes.tolist() != [_RELOAD_ALL_ROW_MODE] * rows
+                or last.tolist() != [-1] * rows
+                or int(workspace[0].item()) < 0
+            ):
+                raise RuntimeError("Installed SparseKvPlan does not support reload-all; rebuild the A5 operator package")
 
     def plan_and_transfer(
         self,

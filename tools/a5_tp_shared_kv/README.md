@@ -172,9 +172,11 @@ Indexer, IndexShare and MTP query packing. The candidate sets
 the visible TopK rows of a request and produces one descriptor per unique
 token. Each layer loads that entire selection, including tokens selected on
 previous steps. The Plan skips resident classification and leaves cache
-ownership and LRU metadata untouched. The existing Plan ABI and resident
-buffer capacity are shared by both arms. Build the updated A5 custom
-operator package before running either arm.
+ownership and LRU metadata untouched. Reload-all shares one ABI-compatible
+state buffer across layers and checks the installed kernel twice at startup
+with the same selection. The resident buffer capacity and direct
+request-level count path are shared by both arms. Build the updated A5
+custom operator package before running either arm.
 
 ```bash
 npu-run submit 2 --minutes 25 -- /usr/bin/bash \

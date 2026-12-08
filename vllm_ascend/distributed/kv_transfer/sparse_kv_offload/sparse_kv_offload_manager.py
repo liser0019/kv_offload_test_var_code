@@ -977,6 +977,8 @@ class SparseKVOffloadManager:
             current_slots=self.current_slots_npu,
             device=device,
         )
+        if not self.sparse_kv_offload_config.reuse_resident_kv:
+            self.simt_lru.verify_reload_all_kernel(device)
         if (
             self.sparse_kv_offload_config.enable_layer_prefetch
             or self.sparse_kv_offload_config.plan_owner_transfer_aiv_blocks != 64
