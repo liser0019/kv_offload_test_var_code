@@ -1413,6 +1413,7 @@ class SparseKVOffloadConfig:
     enable_layer_prefetch: bool = False
     layer_prefetch_aiv_blocks: int = 32
     enable_early_plan_transfer: bool = False
+    enable_plan_request_miss_counts: bool = False
     enable_sorted_tail_transfer: bool = False
     enable_ordered_plan_input: bool = False
     # Target layers can share request metadata on the A5 standalone Decode path.
@@ -1439,6 +1440,10 @@ class SparseKVOffloadConfig:
             not self.enabled or self.keep_device_kv_cache or self.use_fused_overlap
         ):
             raise ValueError("Plan owner transfer controls require Decode-only standalone SFA")
+        if self.enable_plan_request_miss_counts and (
+            not self.enabled or self.keep_device_kv_cache or self.use_fused_overlap
+        ):
+            raise ValueError("Request-level Plan counts require Decode-only standalone sparse KV offload")
         if self.enable_sorted_tail_transfer and not self.enable_layer_prefetch:
             raise ValueError("Sorted tail transfer requires cross-layer KV prefetch")
         return self

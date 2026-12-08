@@ -95,10 +95,7 @@ __simt_callee__ __aicore__ inline void InitializeColdGroup(const PlanBuffers &bu
         }
         if (thread == 0U) {
             buffers.residentRows[row] = static_cast<int32_t>(first);
-            const int64_t left = static_cast<int64_t>(uniqueCount) - static_cast<int64_t>(rowInGroup) * buffers.topk;
-            buffers.missCount[row] = left <= 0           ? 0 :
-                                     left < buffers.topk ? static_cast<int32_t>(left) :
-                                                           static_cast<int32_t>(buffers.topk);
+            PublishMissCount(buffers, first, rowInGroup, rows, uniqueCount);
         }
         // Preserve the empirical thread-1 mode-publication workaround. No extra output.
         if (thread == 1U) {
@@ -605,8 +602,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void CommitHotPlanVf(Pl
         }
         if (thread == 0) {
             buffers.residentRows[row] = first;
-            int64_t left = static_cast<int64_t>(misses) - rowInGroup * topk;
-            buffers.missCount[row] = left <= 0 ? 0 : left < topk ? left : topk;
+            PublishMissCount(buffers, first, rowInGroup, rows, misses);
         }
         if (thread == 1) {
             buffers.rowModes[row] = rows == 1 ? kSingleRow : (rowInGroup == 0 ? kSharedLeader : kSharedFollower);
@@ -1097,6 +1093,15 @@ __aicore__ inline void InitializeGroupStatus(__gm__ int32_t *errors, int64_t fir
     }
 }
 
+__aicore__ inline void ClearGroupMissCount(__gm__ int32_t *counts, int64_t group, bool countPerRequest)
+{
+    // Rejected and inactive groups may reuse a count buffer from an earlier
+    // call. Transfer can be queued before the graph checks the rejection flag.
+    if (countPerRequest) {
+        AscendC::WriteGmBypassDCache<int32_t>(counts + group, 0);
+    }
+}
+
 template <bool cooperative>
 __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_ADDR stablePrefixLens,
                                       GM_ADDR visibleSeqLens, GM_ADDR tokenToReq, GM_ADDR activeRows,
@@ -1114,6 +1119,7 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
     planTiling.maxRequests = gm->maxRequests;
     planTiling.blockSize = gm->blockSize;
     planTiling.localMemoryBytes = gm->localMemoryBytes;
+    const bool countPerRequest = gm->countPerRequest != 0U;
     const int32_t requestedRows = *reinterpret_cast<__gm__ int32_t *>(activeRows);
     const int64_t rows = requestedRows <= 0                 ? 0 :
                          requestedRows < planTiling.maxRows ? requestedRows :
@@ -1130,9 +1136,11 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
     const int64_t rowsPerRequest = planTiling.maxRows / planTiling.maxRequests;
     auto *requestIndices = reinterpret_cast<const __gm__ int32_t *>(tokenToReq);
     auto *errors = reinterpret_cast<__gm__ int32_t *>(compactWorkspace);
+    auto *counts = reinterpret_cast<__gm__ int32_t *>(missCount);
     if (requestedRows < 0 || requestedRows > planTiling.maxRows || (rows % rowsPerRequest) != 0) {
         for (int64_t group = blockIndex; group < planTiling.maxRequests; group += blockCount) {
             InitializeGroupStatus(errors, group * rowsPerRequest, rowsPerRequest, group == 0 ? -1 : INT32_MAX);
+            ClearGroupMissCount(counts, group, countPerRequest);
         }
         return;
     }
@@ -1149,7 +1157,7 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
                               reinterpret_cast<__gm__ int32_t *>(slotToToken),
                               reinterpret_cast<__gm__ int32_t *>(lruSlots),
                               reinterpret_cast<__gm__ int32_t *>(currentSlots),
-                              reinterpret_cast<__gm__ int32_t *>(missCount),
+                              counts,
                               reinterpret_cast<__gm__ int32_t *>(missTokens),
                               reinterpret_cast<__gm__ int32_t *>(missSlots),
                               reinterpret_cast<__gm__ int32_t *>(rowModes),
@@ -1159,7 +1167,8 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
                               capacity,
                               static_cast<int32_t>(planTiling.maxToken),
                               planTiling.blockSize,
-                              planTiling.maxRequests};
+                              planTiling.maxRequests,
+                              countPerRequest};
     auto *groupData = groupControl + kGroupControlWords;
     const uint32_t packetOffset = kScanStorageWords + kGroupControlWords + mapWords + capacity;
     auto mergeStorage = storage.Get<float>();
@@ -1174,6 +1183,9 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
         }
         // Every block reaches the same barrier, including inactive pairs and rejected requests.
         if (first >= rows) {
+            if (!upperRange) {
+                ClearGroupMissCount(counts, group, countPerRequest);
+            }
             AscendC::SyncAll<true>();
             return;
         }
@@ -1194,6 +1206,7 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
         }
         if (result == kGroupRejected && !upperRange) {
             AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+            ClearGroupMissCount(counts, group, countPerRequest);
             AscendC::WriteGmBypassDCache<int32_t>(errors + first, -1);
         }
         // No cache write precedes the shortage check. One AIV can safely replay this request.
@@ -1206,12 +1219,14 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
             InitializeGroupStatus(errors, first, rowsPerRequest);
         }
         if (first >= rows) {
+            ClearGroupMissCount(counts, first / rowsPerRequest, countPerRequest);
             continue;
         }
         const int64_t end = first + rowsPerRequest;
         const int32_t request = requestIndices[first];
         if ((first > 0 && requestIndices[first - 1] == request) || (end < rows && requestIndices[end] == request)) {
             AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+            ClearGroupMissCount(counts, first / rowsPerRequest, countPerRequest);
             AscendC::WriteGmBypassDCache<int32_t>(errors + first, -1);
             continue;
         }
@@ -1232,6 +1247,7 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
                 CopyStagedOutputs(pipe, local, groupControl, first, topk, capacity, lruSlots, missTokens, missSlots);
             } else {
                 AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+                ClearGroupMissCount(counts, first / rowsPerRequest, countPerRequest);
                 AscendC::WriteGmBypassDCache<int32_t>(errors + first, -1);
             }
             continue;
@@ -1268,6 +1284,7 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
             CopyStagedOutputs(pipe, local, groupControl, first, topk, capacity, lruSlots, missTokens, missSlots);
         } else {
             AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+            ClearGroupMissCount(counts, first / rowsPerRequest, countPerRequest);
             AscendC::WriteGmBypassDCache<int32_t>(errors + first, -1);
         }
     }
